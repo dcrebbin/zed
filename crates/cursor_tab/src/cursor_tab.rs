@@ -50,6 +50,11 @@ fn cursor_tab_debug_log_path() -> Option<PathBuf> {
 }
 
 fn write_cursor_tab_debug(arguments: fmt::Arguments<'_>) {
+    // Synchronous file IO runs on the foreground thread (including every
+    // `suggest` call), so only pay for it when debug logging is requested.
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
     static DEBUG_LOG: OnceLock<Option<Mutex<File>>> = OnceLock::new();
     let Some(file) = DEBUG_LOG
         .get_or_init(|| {
@@ -78,7 +83,6 @@ pub const CURSOR_TAB_API_URL: &str = "https://us-only.gcpp.cursor.sh";
 pub const CURSOR_TAB_MODEL: &str = "fast";
 
 const STREAM_CPP_PATH: &str = "aiserver.v1.AiService/StreamCpp";
-const FILE_SYNC_SERVICE_PATH: &str = "aiserver.v1.FileSyncService/";
 
 static CURSOR_TAB_BEARER_TOKEN_ENV_VAR: std::sync::LazyLock<EnvVar> =
     env_var!("CURSOR_TAB_BEARER_TOKEN");
@@ -243,8 +247,9 @@ impl ConnectDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<ConnectFrame>> {
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
+        let mut consumed = 0;
 
-        while let Some(header) = self.buffer.get(..CONNECT_HEADER_LENGTH) {
+        while let Some(header) = self.buffer.get(consumed..consumed + CONNECT_HEADER_LENGTH) {
             let flags = header[0];
             let frame_length =
                 u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
@@ -254,14 +259,15 @@ impl ConnectDecoder {
                     self.max_frame_length
                 );
             }
-            let total_length = CONNECT_HEADER_LENGTH
-                .checked_add(frame_length)
+            let frame_end = consumed
+                .checked_add(CONNECT_HEADER_LENGTH)
+                .and_then(|length| length.checked_add(frame_length))
                 .ok_or_else(|| anyhow!("Connect frame length overflow"))?;
-            if self.buffer.len() < total_length {
+            if self.buffer.len() < frame_end {
                 break;
             }
 
-            let payload = &self.buffer[CONNECT_HEADER_LENGTH..total_length];
+            let payload = &self.buffer[consumed + CONNECT_HEADER_LENGTH..frame_end];
             if flags & CONNECT_COMPRESSED_FLAG != 0 {
                 bail!("compressed Connect frames require transport decompression");
             }
@@ -271,8 +277,9 @@ impl ConnectDecoder {
                 ConnectFrame::Message(Box::new(StreamCppResponse::decode(payload)?))
             };
             frames.push(frame);
-            self.buffer.drain(..total_length);
+            consumed = frame_end;
         }
+        self.buffer.drain(..consumed);
 
         Ok(frames)
     }
@@ -941,102 +948,12 @@ struct CursorTabRequestContext {
     code_results: Vec<CodeResult>,
 }
 
-struct SyncedFile {
-    model_version: i32,
-    contents: String,
-}
-
-enum FileSyncRequest {
-    Upload(FSUploadFileRequest),
-    Sync(FSSyncFileRequest),
-}
-
-impl FileSyncRequest {
-    fn method_name(&self) -> &'static str {
-        match self {
-            Self::Upload(_) => "FSUploadFile",
-            Self::Sync(_) => "FSSyncFile",
-        }
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Upload(request) => request.encode_to_vec(),
-            Self::Sync(request) => request.encode_to_vec(),
-        }
-    }
-}
-
-fn file_sync_api_url(api_url: &str, method_name: &str) -> Result<String> {
-    let api_url = api_url.trim_end_matches('/');
-    if api_url.is_empty() {
-        bail!("Cursor Tab API URL must not be empty");
-    }
-    Ok(format!("{api_url}/{FILE_SYNC_SERVICE_PATH}{method_name}"))
-}
-
 fn stream_cpp_api_url(api_url: &str) -> Result<String> {
     let api_url = api_url.trim_end_matches('/');
     if api_url.is_empty() {
         bail!("Cursor Tab API URL must not be empty");
     }
     Ok(format!("{api_url}/{STREAM_CPP_PATH}"))
-}
-
-fn file_sync_cookie(workspace_root_path: &str) -> String {
-    let hash = sha_256(workspace_root_path);
-    format!("FilesyncCookie={}", &hash[..32])
-}
-
-fn single_file_update(old_contents: &str, new_contents: &str) -> Result<SingleUpdateRequest> {
-    let old_bytes = old_contents.as_bytes();
-    let new_bytes = new_contents.as_bytes();
-    let mut prefix_length = old_bytes
-        .iter()
-        .zip(new_bytes)
-        .take_while(|(old, new)| old == new)
-        .count();
-    while !old_contents.is_char_boundary(prefix_length)
-        || !new_contents.is_char_boundary(prefix_length)
-    {
-        prefix_length = prefix_length.saturating_sub(1);
-    }
-
-    let maximum_suffix_length = old_contents
-        .len()
-        .saturating_sub(prefix_length)
-        .min(new_contents.len().saturating_sub(prefix_length));
-    let mut suffix_length = old_bytes
-        .iter()
-        .rev()
-        .zip(new_bytes.iter().rev())
-        .take(maximum_suffix_length)
-        .take_while(|(old, new)| old == new)
-        .count();
-    while !old_contents.is_char_boundary(old_contents.len() - suffix_length)
-        || !new_contents.is_char_boundary(new_contents.len() - suffix_length)
-    {
-        suffix_length = suffix_length.saturating_sub(1);
-    }
-
-    let old_end = old_contents.len() - suffix_length;
-    let new_end = new_contents.len() - suffix_length;
-    let start_position = old_contents[..prefix_length].encode_utf16().count();
-    let end_position = old_contents[..old_end].encode_utf16().count();
-    let replaced_string = new_contents[prefix_length..new_end].to_owned();
-    Ok(SingleUpdateRequest {
-        start_position: i32::try_from(start_position)?,
-        end_position: i32::try_from(end_position)?,
-        change_length: i32::try_from(end_position.saturating_sub(start_position))?,
-        replaced_string,
-        range: None,
-    })
-}
-
-fn milliseconds_since_epoch(time: SystemTime) -> Option<f64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs_f64() * 1000.0)
 }
 
 fn sha_256(contents: &str) -> String {
@@ -1112,10 +1029,6 @@ fn position_from_lsp(position: lsp::Position) -> Position {
         line: i32::try_from(position.line).unwrap_or(i32::MAX),
         column: i32::try_from(position.character).unwrap_or(i32::MAX),
     }
-}
-
-fn workspace_id(workspace_root_path: &str) -> Option<String> {
-    (!workspace_root_path.is_empty()).then(|| sha_256(workspace_root_path))
 }
 
 fn cursor_relative_history_path(
@@ -1218,9 +1131,6 @@ pub struct CursorTabEditPredictionDelegate {
     project: Entity<Project>,
     edit_prediction_store: Entity<EditPredictionStore>,
     pending_request: Option<Task<Result<()>>>,
-    pending_file_sync: Option<Task<Result<()>>>,
-    synced_files: HashMap<String, SyncedFile>,
-    file_sync_uuid: String,
     current_completion: Option<CurrentCompletion>,
     retrigger_after_accept: bool,
     request_generation: u64,
@@ -1237,9 +1147,6 @@ impl CursorTabEditPredictionDelegate {
             project,
             edit_prediction_store,
             pending_request: None,
-            pending_file_sync: None,
-            synced_files: HashMap::new(),
-            file_sync_uuid: uuid::Uuid::new_v4().to_string(),
             current_completion: None,
             retrigger_after_accept: true,
             request_generation: 0,
@@ -1432,9 +1339,9 @@ impl CursorTabEditPredictionDelegate {
 
         let mut response = http_client.send(request).await?;
         let status = response.status();
-        let mut body = Vec::new();
-        response.body_mut().read_to_end(&mut body).await?;
         if !status.is_success() {
+            let mut body = Vec::new();
+            response.body_mut().read_to_end(&mut body).await?;
             bail!(
                 "Cursor Tab API error: {status} - {}",
                 String::from_utf8_lossy(&body)
@@ -1442,9 +1349,27 @@ impl CursorTabEditPredictionDelegate {
         }
 
         let mut decoder = ConnectDecoder::default();
-        let frames = decoder.push(&body)?;
-        decoder.finish()?;
-        let stream = accumulate_stream_frames(frames)?;
+        let mut frames = Vec::new();
+        let mut chunk = [0; 8 * 1024];
+        let stream = loop {
+            let bytes_read = response.body_mut().read(&mut chunk).await?;
+            if bytes_read == 0 {
+                decoder.finish()?;
+                break accumulate_stream_frames(frames)?;
+            }
+
+            let decoded = decoder.push(&chunk[..bytes_read])?;
+            let stream_is_complete = decoded.iter().any(|frame| {
+                matches!(
+                    frame,
+                    ConnectFrame::Message(message) if message.done_stream == Some(true)
+                )
+            });
+            frames.extend(decoded);
+            if stream_is_complete {
+                break accumulate_stream_frames(frames)?;
+            }
+        };
         log::debug!(
             "Cursor Tab accumulated stream: edits={}, cursor_target={:?}",
             stream.edits.len(),
@@ -1470,134 +1395,6 @@ impl CursorTabEditPredictionDelegate {
             );
         }
         Ok(stream)
-    }
-
-    async fn send_file_sync_request(
-        http_client: Arc<dyn HttpClient>,
-        completion_api_url: SharedString,
-        bearer_token: Arc<str>,
-        client_version: String,
-        request_id: String,
-        session_id: String,
-        file_sync_client_key: String,
-        cookie: String,
-        file_sync_request: FileSyncRequest,
-    ) -> Result<()> {
-        let api_url =
-            file_sync_api_url(completion_api_url.as_ref(), file_sync_request.method_name())?;
-        let request = http_client::Request::builder()
-            .method(http_client::Method::POST)
-            .uri(api_url)
-            .header("content-type", "application/proto")
-            .header("connect-protocol-version", "1")
-            .header("x-cursor-client-type", "ide")
-            .header("x-cursor-client-version", client_version)
-            .header("x-request-id", request_id)
-            .header("x-session-id", session_id)
-            .header("x-fs-client-key", file_sync_client_key)
-            .header("authorization", authorization_header_value(&bearer_token))
-            .header("cookie", cookie)
-            .body(http_client::AsyncBody::from(file_sync_request.encode()))?;
-
-        let mut response = http_client.send(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let mut body = Vec::new();
-            response.body_mut().read_to_end(&mut body).await?;
-            bail!(
-                "Cursor file sync API error: {status} - {}",
-                String::from_utf8_lossy(&body)
-            );
-        }
-        Ok(())
-    }
-
-    fn enqueue_file_sync(
-        &mut self,
-        relative_workspace_path: String,
-        workspace_root_path: &str,
-        contents: String,
-        trigger: EditPredictionRequestTrigger,
-        bearer_token: Arc<str>,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let settings = &all_language_settings(None, cx).edit_predictions.cursor_tab;
-        let file_sync_client_key = settings.file_sync_client_key.clone();
-        if file_sync_client_key.is_empty() {
-            return Ok(());
-        }
-        let file_sync_request =
-            if let Some(synced_file) = self.synced_files.get_mut(&relative_workspace_path) {
-                if trigger != EditPredictionRequestTrigger::BufferEdit
-                    || synced_file.contents == contents
-                {
-                    return Ok(());
-                }
-                let model_version = synced_file.model_version.saturating_add(1);
-                let update = single_file_update(&synced_file.contents, &contents)?;
-                synced_file.contents.clone_from(&contents);
-                synced_file.model_version = model_version;
-                FileSyncRequest::Sync(FSSyncFileRequest {
-                    uuid: self.file_sync_uuid.clone(),
-                    relative_workspace_path: relative_workspace_path.clone(),
-                    model_version,
-                    filesync_updates: vec![FilesyncUpdate {
-                        model_version,
-                        relative_workspace_path: relative_workspace_path.clone(),
-                        updates: vec![update],
-                        expected_file_length: i32::try_from(contents.encode_utf16().count())?,
-                    }],
-                    sha256_hash: sha_256(&contents),
-                })
-            } else {
-                let model_version = 1;
-                self.synced_files.insert(
-                    relative_workspace_path.clone(),
-                    SyncedFile {
-                        model_version,
-                        contents: contents.clone(),
-                    },
-                );
-                FileSyncRequest::Upload(FSUploadFileRequest {
-                    uuid: self.file_sync_uuid.clone(),
-                    relative_workspace_path,
-                    contents: contents.clone(),
-                    model_version,
-                    sha256_hash: sha_256(&contents),
-                })
-            };
-
-        let previous_request = self.pending_file_sync.take();
-        let http_client = self.http_client.clone();
-        let api_url = settings.api_url.clone().into();
-        let client_version = settings.client_version.clone();
-        let request_id = settings.request_id.clone();
-        let session_id = settings.session_id.clone();
-        let cookie = file_sync_cookie(workspace_root_path);
-        self.pending_file_sync = Some(cx.spawn(async move |_, _cx| {
-            if let Some(previous_request) = previous_request
-                && let Err(error) = previous_request.await
-            {
-                log::error!("previous Cursor file sync request failed: {error:#}");
-            }
-            let result = Self::send_file_sync_request(
-                http_client,
-                api_url,
-                bearer_token,
-                client_version,
-                request_id,
-                session_id,
-                file_sync_client_key,
-                cookie,
-                file_sync_request,
-            )
-            .await;
-            if let Err(error) = &result {
-                log::error!("Cursor file sync request failed: {error:#}");
-            }
-            result
-        }));
-        Ok(())
     }
 }
 
@@ -1685,99 +1482,6 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
             return;
         }
 
-        let cursor = cursor_position.to_point_utf16(&snapshot);
-        let CursorTabRequestContext {
-            file_diff_histories,
-            additional_files,
-            code_results,
-        } = self.request_context(&buffer, cursor_position, cx);
-        log::debug!(
-            "Cursor Tab request context: file_diff_histories={}, additional_files={}, code_results={}",
-            file_diff_histories.len(),
-            additional_files.len(),
-            code_results.len()
-        );
-        write_cursor_tab_debug(format_args!(
-            "request context: file_diff_histories={}, additional_files={}, code_results={}",
-            file_diff_histories.len(),
-            additional_files.len(),
-            code_results.len()
-        ));
-        for history in &file_diff_histories {
-            log::debug!(
-                "Cursor Tab file diff history: file={:?}, edits={}, latest={:?}",
-                history.file_name,
-                history.diff_history.len(),
-                history.diff_history.last()
-            );
-            write_cursor_tab_debug(format_args!(
-                "file diff history: file={:?}, edits={}",
-                history.file_name,
-                history.diff_history.len(),
-            ));
-        }
-        let (relative_workspace_path, workspace_root_path, language_id) = {
-            let buffer = buffer.read(cx);
-            let relative_workspace_path = buffer
-                .file()
-                .map(|file| file.path().as_std_path().to_string_lossy().into_owned())
-                .filter(|path| !path.is_empty())
-                .unwrap_or_else(|| "Untitled-1".to_string());
-            let workspace_root_path = buffer
-                .file()
-                .and_then(|file| file.as_local())
-                .map(|file| {
-                    let mut root = file.abs_path(cx);
-                    for _ in file.path().as_std_path().components() {
-                        root.pop();
-                    }
-                    root
-                })
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let language_id = buffer
-                .language()
-                .map(|language| language.name().lsp_id())
-                .unwrap_or_else(|| "plaintext".to_string());
-            (relative_workspace_path, workspace_root_path, language_id)
-        };
-        let current_file_path = relative_workspace_path.clone();
-        let settings = &all_language_settings(None, cx).edit_predictions.cursor_tab;
-        let api_url = settings.api_url.clone().into();
-        let model = settings.model.clone();
-        let client_version = settings.client_version.clone();
-        let request_id = settings.request_id.clone();
-        let session_id = settings.session_id.clone();
-        let http_client = self.http_client.clone();
-        let contents = snapshot.text();
-        if let Err(error) = self.enqueue_file_sync(
-            relative_workspace_path.clone(),
-            &workspace_root_path,
-            contents.clone(),
-            trigger,
-            bearer_token.clone(),
-            cx,
-        ) {
-            log::error!("failed to prepare Cursor file sync request: {error:#}");
-        }
-        let started_at = Instant::now();
-        let intent_source = match trigger {
-            EditPredictionRequestTrigger::DiagnosticNavigation => "linter_errors",
-            EditPredictionRequestTrigger::Explicit => "manual_trigger",
-            EditPredictionRequestTrigger::LSPCompletionAccepted => "lsp_suggestions",
-            EditPredictionRequestTrigger::PredictionAccepted
-            | EditPredictionRequestTrigger::PredictionPartiallyAccepted => "cursor_prediction",
-            EditPredictionRequestTrigger::BufferEdit => "editor_change",
-            EditPredictionRequestTrigger::EditorCreated
-            | EditPredictionRequestTrigger::ProviderChanged
-            | EditPredictionRequestTrigger::UserInfoChanged
-            | EditPredictionRequestTrigger::VimModeChanged
-            | EditPredictionRequestTrigger::SettingsChanged
-            | EditPredictionRequestTrigger::CursorClick
-            | EditPredictionRequestTrigger::Other => "typing",
-        };
-
         self.request_generation = self.request_generation.wrapping_add(1);
         let generation = self.request_generation;
         self.current_completion = None;
@@ -1797,59 +1501,147 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
                     ));
                     return Ok(None);
                 }
+                let started_at = Instant::now();
+
+                let (
+                    snapshot,
+                    CursorTabRequestContext {
+                        file_diff_histories,
+                        additional_files,
+                        code_results,
+                    },
+                    relative_workspace_path,
+                    workspace_root_path,
+                    language_id,
+                    api_url,
+                    model,
+                    client_version,
+                    request_id,
+                    session_id,
+                    http_client,
+                ) = this.update(cx, |this, cx| {
+                    let request_context = this.request_context(&buffer, cursor_position, cx);
+                    let buffer = buffer.read(cx);
+                    let snapshot = buffer.snapshot();
+                    let relative_workspace_path = buffer
+                        .file()
+                        .map(|file| file.path().as_std_path().to_string_lossy().into_owned())
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| "Untitled-1".to_string());
+                    let workspace_root_path = buffer
+                        .file()
+                        .and_then(|file| file.as_local())
+                        .map(|file| {
+                            let mut root = file.abs_path(cx);
+                            for _ in file.path().as_std_path().components() {
+                                root.pop();
+                            }
+                            root
+                        })
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let language_id = buffer
+                        .language()
+                        .map(|language| language.name().lsp_id())
+                        .unwrap_or_else(|| "plaintext".to_string());
+                    let settings = &all_language_settings(None, cx).edit_predictions.cursor_tab;
+                    (
+                        snapshot,
+                        request_context,
+                        relative_workspace_path,
+                        workspace_root_path,
+                        language_id,
+                        SharedString::from(settings.api_url.clone()),
+                        settings.model.clone(),
+                        settings.client_version.clone(),
+                        settings.request_id.clone(),
+                        settings.session_id.clone(),
+                        this.http_client.clone(),
+                    )
+                })?;
+                let cursor = cursor_position.to_point_utf16(&snapshot);
+                let current_file_path = relative_workspace_path.clone();
+                let intent_source = match trigger {
+                    EditPredictionRequestTrigger::DiagnosticNavigation => "linter_errors",
+                    EditPredictionRequestTrigger::Explicit => "manual_trigger",
+                    EditPredictionRequestTrigger::LSPCompletionAccepted => "lsp_suggestions",
+                    EditPredictionRequestTrigger::PredictionAccepted
+                    | EditPredictionRequestTrigger::PredictionPartiallyAccepted => "cursor_prediction",
+                    EditPredictionRequestTrigger::BufferEdit => "editor_change",
+                    EditPredictionRequestTrigger::EditorCreated
+                    | EditPredictionRequestTrigger::ProviderChanged
+                    | EditPredictionRequestTrigger::UserInfoChanged
+                    | EditPredictionRequestTrigger::VimModeChanged
+                    | EditPredictionRequestTrigger::SettingsChanged
+                    | EditPredictionRequestTrigger::CursorClick
+                    | EditPredictionRequestTrigger::Other => "typing",
+                };
+                log::debug!(
+                    "Cursor Tab request context: file_diff_histories={}, additional_files={}, code_results={}",
+                    file_diff_histories.len(),
+                    additional_files.len(),
+                    code_results.len()
+                );
 
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .context("system clock is before the Unix epoch")?
                     .as_millis() as f64;
-                let linter_errors = linter_errors(&snapshot);
                 let client_timezone_offset = UtcOffset::current_local_offset()
                     .ok()
                     .map(|offset| -f64::from(offset.whole_minutes()));
-                write_cursor_tab_debug(format_args!(
-                    "request metadata: intent={intent_source:?}, generation={generation}, linter_errors={}",
-                    linter_errors.len(),
-                ));
                 log::debug!(
                     "Cursor Tab current file: path={relative_workspace_path:?}, language={language_id:?}, cursor={cursor:?}, bytes={}, lines={}, version={:?}",
-                    contents.len(),
-                    contents.lines().count(),
+                    snapshot.len(),
+                    snapshot.max_point().row + 1,
                     file_version(&snapshot)
                 );
                 write_cursor_tab_debug(format_args!(
-                    "current file: path={relative_workspace_path:?}, language={language_id:?}, cursor={cursor:?}, bytes={}, lines={}, version={:?}",
-                    contents.len(),
-                    contents.lines().count(),
+                    "current file: path={relative_workspace_path:?}, language={language_id:?}, cursor={cursor:?}, bytes={}, lines={}, version={:?}, intent={intent_source:?}, generation={generation}",
+                    snapshot.len(),
+                    snapshot.max_point().row + 1,
                     file_version(&snapshot),
                 ));
-                let request = StreamCppRequestInput {
-                    relative_workspace_path,
-                    workspace_root_path,
-                    sha_256_hash: Some(sha_256(&contents)),
-                    file_version: file_version(&snapshot),
-                    contents,
-                    cursor_position: CursorPosition {
-                        line: i32::try_from(cursor.row)?,
-                        column: i32::try_from(cursor.column)?,
-                    },
-                    selection: None,
-                    language_id,
-                    linter_errors,
-                    file_diff_histories,
-                    merged_diff_histories: Vec::new(),
-                    additional_files,
-                    code_results,
-                    model_name: Some(model),
-                    intent_source: Some(intent_source.to_string()),
-                    workspace_id: None,
-                    client_time: now,
-                    time_since_request_start: started_at.elapsed().as_millis() as f64,
-                    time_at_request_send: now,
-                    client_timezone_offset,
-                    supports_cpt: true,
-                    supports_crlf_cpt: true,
-                }
-                .build()?;
+                let file_version = file_version(&snapshot);
+                let cursor_position = CursorPosition {
+                    line: i32::try_from(cursor.row)?,
+                    column: i32::try_from(cursor.column)?,
+                };
+                let request = cx
+                    .background_spawn({
+                        let snapshot = snapshot.clone();
+                        async move {
+                        let contents = snapshot.text();
+                        let linter_errors = linter_errors(&snapshot);
+                        StreamCppRequestInput {
+                            relative_workspace_path,
+                            workspace_root_path,
+                            sha_256_hash: Some(sha_256(&contents)),
+                            file_version,
+                            contents,
+                            cursor_position,
+                            selection: None,
+                            language_id,
+                            linter_errors,
+                            file_diff_histories,
+                            merged_diff_histories: Vec::new(),
+                            additional_files,
+                            code_results,
+                            model_name: Some(model),
+                            intent_source: Some(intent_source.to_string()),
+                            workspace_id: None,
+                            client_time: now,
+                            time_since_request_start: started_at.elapsed().as_millis() as f64,
+                            time_at_request_send: now,
+                            client_timezone_offset,
+                            supports_cpt: true,
+                            supports_crlf_cpt: true,
+                        }
+                        .build()
+                        }
+                    })
+                    .await?;
 
                 let mut stream = Self::fetch_completion(
                     http_client,
@@ -1868,60 +1660,73 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
                     ));
                     return Ok(None);
                 }
-                let contents = snapshot.text();
-                let cursor_at_end = cursor == snapshot.max_point().to_point_utf16(&snapshot);
-                let current_line_prefix = snapshot
-                    .text_for_range(PointUtf16::new(cursor.row, 0)..cursor)
-                    .collect::<String>();
-                let prepared_edits = prepared_edits_from_stream(
-                    &mut stream,
-                    &snapshot,
-                    cursor,
-                    &current_line_prefix,
-                    &contents,
-                    cursor_at_end,
-                )?;
-                log::debug!(
-                    "Cursor Tab prepared edits: cursor={cursor:?}, current_line_prefix={current_line_prefix:?}, edits={prepared_edits:?}"
-                );
-                let cursor_target = cursor_target_from_stream(&stream);
-                let should_retrigger = cursor_target.is_none_or(|target| target.should_retrigger_cpp);
-                let mut predicted_cursor_position = cursor_target.and_then(|target| {
-                    map_cursor_target(&snapshot, &prepared_edits, &current_file_path, target)
-                });
-                log::debug!(
-                    "Cursor Tab cursor target mapping: target={:?}, edits={:?}, mapped={:?}",
-                    cursor_target.map(|target| (
-                        target.relative_path.as_str(),
-                        target.line_number_one_indexed,
-                        target.expected_content.as_str(),
-                        target.should_retrigger_cpp,
-                    )),
-                    prepared_edits,
-                    predicted_cursor_position,
-                );
-                write_cursor_tab_debug(format_args!(
-                    "cursor target mapping: target={:?}, edits={prepared_edits:?}, mapped={predicted_cursor_position:?}",
-                    cursor_target.map(|target| (
-                        target.relative_path.as_str(),
-                        target.line_number_one_indexed,
-                        target.expected_content.as_str(),
-                        target.should_retrigger_cpp,
-                    )),
-                ));
-                let edits = anchors_from_prepared_edits(&snapshot, &prepared_edits);
-                if edits.is_empty() {
-                    predicted_cursor_position = cursor_target.and_then(|target| {
-                        predicted_cursor_in_snapshot(&snapshot, &current_file_path, target, |_| false)
-                    }).filter(|position| position.anchor.to_point_utf16(&snapshot) != cursor);
-                }
-                if edits.is_empty() && predicted_cursor_position.is_none() {
-                    log::debug!("Cursor Tab suppressed no-op: server replacement matches the request snapshot");
+                // Diffing and multidiff reconstruction scale with the file size,
+                // so keep them off the foreground thread.
+                let Some((edits, predicted_cursor_position, should_retrigger)) = cx
+                    .background_spawn({
+                        let snapshot = snapshot.clone();
+                        async move {
+                    let contents = snapshot.text();
+                    let cursor_at_end = cursor == snapshot.max_point().to_point_utf16(&snapshot);
+                    let current_line_prefix = snapshot
+                        .text_for_range(PointUtf16::new(cursor.row, 0)..cursor)
+                        .collect::<String>();
+                    let prepared_edits = prepared_edits_from_stream(
+                        &mut stream,
+                        &snapshot,
+                        cursor,
+                        &current_line_prefix,
+                        &contents,
+                        cursor_at_end,
+                    )?;
+                    log::debug!(
+                        "Cursor Tab prepared edits: cursor={cursor:?}, current_line_prefix={current_line_prefix:?}, edits={prepared_edits:?}"
+                    );
+                    let cursor_target = cursor_target_from_stream(&stream);
+                    let should_retrigger = cursor_target.is_none_or(|target| target.should_retrigger_cpp);
+                    let mut predicted_cursor_position = cursor_target.and_then(|target| {
+                        map_cursor_target(&snapshot, &prepared_edits, &current_file_path, target)
+                    });
+                    log::debug!(
+                        "Cursor Tab cursor target mapping: target={:?}, edits={:?}, mapped={:?}",
+                        cursor_target.map(|target| (
+                            target.relative_path.as_str(),
+                            target.line_number_one_indexed,
+                            target.expected_content.as_str(),
+                            target.should_retrigger_cpp,
+                        )),
+                        prepared_edits,
+                        predicted_cursor_position,
+                    );
                     write_cursor_tab_debug(format_args!(
-                        "suppressed no-op: generation={generation}, server replacement matches the request snapshot"
+                        "cursor target mapping: target={:?}, edits={prepared_edits:?}, mapped={predicted_cursor_position:?}",
+                        cursor_target.map(|target| (
+                            target.relative_path.as_str(),
+                            target.line_number_one_indexed,
+                            target.expected_content.as_str(),
+                            target.should_retrigger_cpp,
+                        )),
                     ));
+                    let edits = anchors_from_prepared_edits(&snapshot, &prepared_edits);
+                    if edits.is_empty() {
+                        predicted_cursor_position = cursor_target.and_then(|target| {
+                            predicted_cursor_in_snapshot(&snapshot, &current_file_path, target, |_| false)
+                        }).filter(|position| position.anchor.to_point_utf16(&snapshot) != cursor);
+                    }
+                    if edits.is_empty() && predicted_cursor_position.is_none() {
+                        log::debug!("Cursor Tab suppressed no-op: server replacement matches the request snapshot");
+                        write_cursor_tab_debug(format_args!(
+                            "suppressed no-op: generation={generation}, server replacement matches the request snapshot"
+                        ));
+                        return Ok::<_, anyhow::Error>(None);
+                    }
+                    Ok(Some((edits, predicted_cursor_position, should_retrigger)))
+                        }
+                    })
+                    .await?
+                else {
                     return Ok(None);
-                }
+                };
                 let edit_preview = buffer
                     .read_with(cx, |buffer, cx| buffer.preview_edits(edits.clone(), cx))
                     .await;
@@ -1999,13 +1804,13 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
             log::debug!("Cursor Tab suggest: no stored completion");
             return None;
         };
-        let Some(edits) = completion.interpolate(&buffer.read(cx).snapshot()) else {
+        let snapshot = buffer.read(cx).snapshot();
+        let Some(edits) = completion.interpolate(&snapshot) else {
             log::debug!("Cursor Tab suggest: completion did not interpolate into live buffer");
             return None;
         };
         if edits.is_empty()
             && completion.cursor_position.is_some_and(|position| {
-                let snapshot = buffer.read(cx).snapshot();
                 position.anchor.to_offset(&snapshot) == cursor_position.to_offset(&snapshot)
             })
         {
@@ -2095,7 +1900,7 @@ mod tests {
             );
         });
 
-        let errors = linter_errors(&buffer.read(cx).snapshot());
+        let errors = cx.update(|cx| linter_errors(&buffer.read(cx).snapshot()));
         assert_eq!(errors.len(), 3);
         assert_eq!(errors[0].message, "unused function");
         assert_eq!(errors[0].severity, Some(2));
@@ -2136,8 +1941,17 @@ mod tests {
 
     #[test]
     fn official_multidiff_streams_match_debug_diffs() -> Result<()> {
-        let captures: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/official_streams.json"))?;
+        for fixture in [
+            (include_str!("fixtures/official_streams.json"), true),
+            (include_str!("fixtures/locations_streams.json"), false),
+        ] {
+            verify_multidiff_streams(fixture.0, fixture.1)?;
+        }
+        Ok(())
+    }
+
+    fn verify_multidiff_streams(fixture: &str, verify_debug_diff: bool) -> Result<()> {
+        let captures: serde_json::Value = serde_json::from_str(fixture)?;
         for capture in captures.as_array().context("missing captures")? {
             let mut hunks: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
             for line in capture["diff"].as_str().context("missing diff")?.lines() {
@@ -2183,17 +1997,51 @@ mod tests {
                         is_multidiff_model: true,
                     }),
                     range_to_replace: range,
+                    cursor_prediction_target: message.get("cursorPredictionTarget").map(|target| {
+                        CursorPredictionTarget {
+                            relative_path: target["relativePath"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            line_number_one_indexed: target["lineNumberOneIndexed"]
+                                .as_i64()
+                                .and_then(|line| i32::try_from(line).ok())
+                                .unwrap_or_default(),
+                            expected_content: target["expectedContent"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            should_retrigger_cpp: target["shouldRetriggerCpp"]
+                                .as_bool()
+                                .unwrap_or_default(),
+                        }
+                    }),
                     text: message["text"].as_str().unwrap_or_default().to_owned(),
                     should_remove_leading_eol: message["shouldRemoveLeadingEol"].as_bool(),
                     begin_edit: message["beginEdit"].as_bool(),
                     done_edit: message["doneEdit"].as_bool(),
                     done_stream: message["doneStream"].as_bool(),
+                    binding_id: message["bindingId"].as_str().map(str::to_owned),
                     ..Default::default()
                 })));
             }
             let stream = accumulate_stream_frames(frames)?;
+            let expected_edit_count = capture["messages"]
+                .as_array()
+                .context("missing messages")?
+                .iter()
+                .take_while(|message| message["doneStream"] != true)
+                .filter(|message| message["doneEdit"] == true)
+                .count();
+            assert!(stream.edits.iter().all(|edit| edit.range.is_some()));
+            if !verify_debug_diff {
+                assert_eq!(stream.edits.len(), expected_edit_count);
+                assert!(stream.edits.iter().all(|edit| edit.binding_id.is_some()));
+            }
             let updated = apply_multidiff_stream(&stream, &original)?;
-            assert_eq!(updated, expected_lines.join("\n"));
+            if verify_debug_diff {
+                assert_eq!(updated, expected_lines.join("\n"));
+            }
             let mut replayed = original.clone();
             for (range, text) in multidiff_edits(&original, &updated).into_iter().rev() {
                 replayed.replace_range(range, &text);
@@ -3209,34 +3057,10 @@ mod tests {
     }
 
     #[test]
-    fn constructs_file_sync_service_urls() {
-        assert_eq!(
-            file_sync_api_url(CURSOR_TAB_API_URL, "FSSyncFile").unwrap(),
-            "https://us-only.gcpp.cursor.sh/aiserver.v1.FileSyncService/FSSyncFile"
-        );
+    fn constructs_stream_cpp_service_url() {
         assert_eq!(
             stream_cpp_api_url(CURSOR_TAB_API_URL).unwrap(),
             "https://us-only.gcpp.cursor.sh/aiserver.v1.AiService/StreamCpp"
         );
-    }
-
-    #[test]
-    fn computes_file_sync_update_in_utf16_offsets() {
-        let update = single_file_update("a😀c", "a😀longer c").unwrap();
-
-        assert_eq!(update.start_position, 3);
-        assert_eq!(update.end_position, 3);
-        assert_eq!(update.change_length, 0);
-        assert_eq!(update.replaced_string, "longer ");
-    }
-
-    #[test]
-    fn computes_file_sync_replacement() {
-        let update = single_file_update("hello world", "hello rust").unwrap();
-
-        assert_eq!(update.start_position, 6);
-        assert_eq!(update.end_position, 11);
-        assert_eq!(update.change_length, 5);
-        assert_eq!(update.replaced_string, "rust");
     }
 }
