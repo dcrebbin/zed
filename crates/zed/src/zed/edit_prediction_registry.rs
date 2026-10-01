@@ -5,13 +5,16 @@ use copilot::CopilotEditPredictionDelegate;
 use cursor_tab::{CursorTabEditPredictionDelegate, load_cursor_tab_bearer_token};
 use edit_prediction::{EditPredictionModel, ZedEditPredictionDelegate, fim};
 use editor::{EditPredictionRequestTrigger, Editor};
-use gpui::{AnyWindowHandle, App, AppContext as _, Context, Entity, WeakEntity};
+use gpui::{AnyWindowHandle, App, AppContext as _, Context, Entity, Global, WeakEntity};
+use gpui_tokio::Tokio;
+use http_client::HttpClient;
 use language::language_settings::{
     EditPredictionPromptFormat, EditPredictionProvider, all_language_settings,
 };
 
+use reqwest_client::ReqwestClient;
 use settings::SettingsStore;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use ui::Window;
 
 pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
@@ -272,9 +275,9 @@ fn assign_edit_prediction_provider(
                     store.register_buffer(buffer, &project, cx);
                 }
             });
-            let provider = cx.new(|_| {
-                CursorTabEditPredictionDelegate::new(client.http_client(), project, store)
-            });
+            let http_client = cursor_tab_http_client(client, cx);
+            let provider =
+                cx.new(|_| CursorTabEditPredictionDelegate::new(http_client, project, store));
             editor.set_edit_prediction_provider(Some(provider), trigger, window, cx);
         }
         Some(EditPredictionProviderConfig::Zed(model)) => {
@@ -313,6 +316,46 @@ fn assign_edit_prediction_provider(
             }
         }
     }
+}
+
+// Cursor Tab requests come in bursts while typing. Reconnecting after a pause
+// costs a TCP and TLS handshake to a distant region (~330ms measured from
+// Australia), so keep the connection pooled for much longer than the default.
+const CURSOR_TAB_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Shared by every editor so that switching files reuses the warm connection.
+struct GlobalCursorTabHttpClient(Arc<dyn HttpClient>);
+
+impl Global for GlobalCursorTabHttpClient {}
+
+fn cursor_tab_http_client(client: &Client, cx: &mut App) -> Arc<dyn HttpClient> {
+    if let Some(global) = cx.try_global::<GlobalCursorTabHttpClient>() {
+        return global.0.clone();
+    }
+    let fallback = client.http_client();
+    let user_agent = fallback
+        .user_agent()
+        .and_then(|user_agent| user_agent.to_str().ok())
+        .unwrap_or("Zed")
+        .to_owned();
+    let proxy = fallback.proxy().cloned();
+    let dedicated_client = {
+        let _guard = Tokio::handle(cx).enter();
+        ReqwestClient::proxy_user_agent_and_pool_idle_timeout(
+            proxy,
+            &user_agent,
+            CURSOR_TAB_POOL_IDLE_TIMEOUT,
+        )
+    };
+    let http_client: Arc<dyn HttpClient> = match dedicated_client {
+        Ok(dedicated_client) => Arc::new(dedicated_client),
+        Err(error) => {
+            log::error!("failed to create Cursor Tab HTTP client, using the shared one: {error:#}");
+            fallback
+        }
+    };
+    cx.set_global(GlobalCursorTabHttpClient(http_client.clone()));
+    http_client
 }
 
 #[cfg(test)]

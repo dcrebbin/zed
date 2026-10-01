@@ -5,6 +5,8 @@ mod cursor_target;
 mod debug_log;
 mod edits;
 mod multidiff;
+#[cfg(test)]
+mod perf_tests;
 mod request;
 mod request_context;
 mod response;
@@ -15,7 +17,10 @@ use language::language_settings::all_language_settings;
 use language_model::{ApiKeyState, AuthenticateError, EnvVar, env_var};
 use std::sync::Arc;
 
-pub use connect::{ConnectDecoder, ConnectFrame, encode_connect_message};
+pub use connect::{
+    ConnectDecoder, ConnectFrame, EncodedConnectMessage, encode_compressed_connect_message,
+    encode_connect_message,
+};
 pub use cursor_tab_edit_prediction_delegate::CursorTabEditPredictionDelegate;
 pub use request::*;
 pub use response::{CursorPredictionTarget, ModelInfo, RangeToReplace, StreamCppResponse};

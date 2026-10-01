@@ -31,6 +31,13 @@ impl ReqwestClient {
     /// [`ReqwestClient::proxy_user_agent_and_read_timeout`]); `None` leaves
     /// reads without a timeout.
     fn builder(read_timeout: Option<Duration>) -> reqwest::ClientBuilder {
+        Self::builder_with_pool_idle_timeout(read_timeout, Duration::from_secs(30))
+    }
+
+    fn builder_with_pool_idle_timeout(
+        read_timeout: Option<Duration>,
+        pool_idle_timeout: Duration,
+    ) -> reqwest::ClientBuilder {
         let builder = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(10))
@@ -39,7 +46,7 @@ impl ReqwestClient {
             // stale reused HTTP/2 connection is a common source of
             // `BadRecordMac` TLS errors against long-lived endpoints.
             .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(pool_idle_timeout)
             .http2_keep_alive_interval(Duration::from_secs(15))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true);
@@ -85,11 +92,36 @@ impl ReqwestClient {
         user_agent: &str,
         read_timeout: Option<Duration>,
     ) -> anyhow::Result<Self> {
+        Self::with_builder(proxy, user_agent, Self::builder(read_timeout))
+    }
+
+    /// Like [`ReqwestClient::proxy_and_user_agent`], but keeps idle pooled
+    /// connections for `pool_idle_timeout` instead of 30 seconds. Latency-sensitive
+    /// callers that make bursts of requests separated by pauses (such as edit
+    /// predictions while typing) otherwise pay a fresh TCP and TLS handshake
+    /// after every pause. HTTP/2 keep-alive pings keep the idle connection healthy.
+    pub fn proxy_user_agent_and_pool_idle_timeout(
+        proxy: Option<Url>,
+        user_agent: &str,
+        pool_idle_timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::with_builder(
+            proxy,
+            user_agent,
+            Self::builder_with_pool_idle_timeout(None, pool_idle_timeout),
+        )
+    }
+
+    fn with_builder(
+        proxy: Option<Url>,
+        user_agent: &str,
+        builder: reqwest::ClientBuilder,
+    ) -> anyhow::Result<Self> {
         let user_agent = HeaderValue::from_str(user_agent)?;
 
         let mut map = HeaderMap::new();
         map.insert(http::header::USER_AGENT, user_agent.clone());
-        let mut client = Self::builder(read_timeout).default_headers(map);
+        let mut client = builder.default_headers(map);
         let client_has_proxy;
 
         if let Some(proxy) = proxy.as_ref().and_then(|proxy_url| {

@@ -19,7 +19,8 @@ use std::{
 };
 
 use crate::{
-    client::StreamCppConnection,
+    client::{StreamCppConnection, StreamUpdate},
+    connect::encode_compressed_connect_message,
     cursor_tab_bearer_token,
     debug_log::write_cursor_tab_debug,
     edits::prepare_prediction,
@@ -65,6 +66,7 @@ struct CompletionRequest {
     cursor_position: Anchor,
     trigger: EditPredictionRequestTrigger,
     generation: u64,
+    refreshed_at: Instant,
     started_at: Instant,
     file: CurrentFileMetadata,
     context: CursorTabRequestContext,
@@ -116,6 +118,7 @@ impl CursorTabEditPredictionDelegate {
             cursor_position,
             trigger,
             generation,
+            refreshed_at: started_at,
             started_at,
             file,
             context,
@@ -150,13 +153,14 @@ impl CursorTabEditPredictionDelegate {
         this: &WeakEntity<Self>,
         request: CompletionRequest,
         cx: &mut AsyncApp,
-    ) -> Result<Option<CurrentCompletion>> {
+    ) -> Result<()> {
         let CompletionRequest {
             buffer,
             snapshot,
             cursor_position,
             trigger,
             generation,
+            refreshed_at,
             started_at,
             file,
             context,
@@ -190,11 +194,11 @@ impl CursorTabEditPredictionDelegate {
             file_version(&snapshot),
         ));
 
-        let stream_cpp_request = cx
+        let encoded_request = cx
             .background_spawn({
                 let snapshot = snapshot.clone();
                 async move {
-                    build_stream_cpp_request(
+                    let request = build_stream_cpp_request(
                         &snapshot,
                         cursor,
                         file,
@@ -202,85 +206,177 @@ impl CursorTabEditPredictionDelegate {
                         model,
                         intent_source,
                         clock,
-                    )
+                    )?;
+                    encode_compressed_connect_message(&request)
                 }
             })
             .await?;
-        let stream = connection.stream_cpp(stream_cpp_request).await?;
-        if !Self::is_current_generation(this, generation, "after fetch", cx)? {
-            return Ok(None);
-        }
-
-        // Diffing and multidiff reconstruction scale with the file size,
-        // so keep them off the foreground thread.
-        let Some(prediction) = cx
-            .background_spawn({
-                let snapshot = snapshot.clone();
-                async move {
-                    prepare_prediction(stream, &snapshot, cursor, &current_file_path, generation)
-                }
-            })
-            .await?
-        else {
-            return Ok(None);
+        let mut timings = RequestTimings {
+            generation,
+            refreshed_at,
+            started_at,
+            built_at: Instant::now(),
+            uncompressed_bytes: encoded_request.uncompressed_length,
+            sent_bytes: encoded_request.frame.len(),
+            headers_at: None,
+            first_frame_at: None,
+            first_shown_at: None,
+            done_at: None,
         };
-        let edit_preview = buffer
-            .read_with(cx, |buffer, cx| {
-                buffer.preview_edits(prediction.edits.clone(), cx)
-            })
-            .await;
-        Ok(Some(CurrentCompletion {
-            snapshot,
-            edits: prediction.edits,
-            cursor_position: prediction.cursor_position,
-            should_retrigger: prediction.should_retrigger,
-            edit_preview,
-        }))
+        let mut reader = connection.stream_cpp(encoded_request).await?;
+        timings.headers_at = Some(Instant::now());
+
+        while let Some(update) = reader.next_update().await? {
+            let (stream, is_final) = match update {
+                StreamUpdate::Partial(stream) => (stream, false),
+                StreamUpdate::Complete(stream) => (stream, true),
+            };
+            timings.first_frame_at = reader.first_frame_at;
+            if !Self::is_current_generation(this, generation, "after fetch", cx)? {
+                return Ok(());
+            }
+
+            // Diffing and multidiff reconstruction scale with the file size,
+            // so keep them off the foreground thread.
+            let prediction = cx
+                .background_spawn({
+                    let snapshot = snapshot.clone();
+                    let current_file_path = current_file_path.clone();
+                    async move {
+                        prepare_prediction(
+                            stream,
+                            &snapshot,
+                            cursor,
+                            &current_file_path,
+                            generation,
+                        )
+                    }
+                })
+                .await?;
+            let completion = match prediction {
+                Some(prediction) => {
+                    let edit_preview = buffer
+                        .read_with(cx, |buffer, cx| {
+                            buffer.preview_edits(prediction.edits.clone(), cx)
+                        })
+                        .await;
+                    Some(CurrentCompletion {
+                        snapshot: snapshot.clone(),
+                        edits: prediction.edits,
+                        cursor_position: prediction.cursor_position,
+                        should_retrigger: prediction.should_retrigger,
+                        edit_preview,
+                    })
+                }
+                None => None,
+            };
+
+            if is_final {
+                timings.done_at = Some(Instant::now());
+            }
+            let is_shown = completion.is_some();
+            if !is_final && !is_shown {
+                continue;
+            }
+            let stored = this.update(cx, |this, cx| {
+                this.store_completion(generation, completion, is_final, cx)
+            })?;
+            if stored && is_shown && timings.first_shown_at.is_none() {
+                timings.first_shown_at = Some(Instant::now());
+            }
+            if is_final {
+                break;
+            }
+        }
+        timings.log();
+        Ok(())
     }
 
     fn store_completion(
         &mut self,
         generation: u64,
-        result: &Result<Option<CurrentCompletion>>,
+        completion: Option<CurrentCompletion>,
+        is_final: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.request_generation != generation {
             write_cursor_tab_debug(format_args!(
                 "discarding stale generation {generation} before store, current={}",
                 self.request_generation
             ));
-            return;
+            return false;
         }
-        self.pending_request = None;
-        match result {
-            Ok(Some(completion)) => {
-                log::debug!(
-                    "Cursor Tab storing completion: generation={generation}, edits={}, text={:?}, cursor_position={:?}",
-                    completion.edits.len(),
-                    completion
-                        .edits
-                        .iter()
-                        .map(|(_, text)| text.as_ref())
-                        .collect::<Vec<_>>(),
-                    completion.cursor_position,
-                );
-                write_cursor_tab_debug(format_args!(
-                    "storing completion: generation={generation}, edits={}, cursor_position={:?}",
-                    completion.edits.len(),
-                    completion.cursor_position,
-                ));
-                self.current_completion = Some(completion.clone());
-            }
-            Ok(None) => log::debug!("Cursor Tab did not store completion: empty result"),
-            Err(error) => log::debug!("Cursor Tab did not store completion: error={error:#}"),
+        if is_final {
+            self.pending_request = None;
         }
+        let Some(completion) = completion else {
+            // A final stream with nothing to show keeps any partial completion
+            // that is already visible.
+            log::debug!("Cursor Tab did not store completion: empty result");
+            cx.notify();
+            return false;
+        };
+        log::debug!(
+            "Cursor Tab storing completion: generation={generation}, is_final={is_final}, edits={}, text={:?}, cursor_position={:?}",
+            completion.edits.len(),
+            completion
+                .edits
+                .iter()
+                .map(|(_, text)| text.as_ref())
+                .collect::<Vec<_>>(),
+            completion.cursor_position,
+        );
+        write_cursor_tab_debug(format_args!(
+            "storing completion: generation={generation}, is_final={is_final}, edits={}, cursor_position={:?}",
+            completion.edits.len(),
+            completion.cursor_position,
+        ));
+        self.current_completion = Some(completion);
         cx.notify();
+        true
     }
 
     fn cancel_request(&mut self) {
         self.request_generation = self.request_generation.wrapping_add(1);
         self.pending_request = None;
         self.current_completion = None;
+    }
+}
+
+struct RequestTimings {
+    generation: u64,
+    refreshed_at: Instant,
+    started_at: Instant,
+    built_at: Instant,
+    uncompressed_bytes: usize,
+    sent_bytes: usize,
+    headers_at: Option<Instant>,
+    first_frame_at: Option<Instant>,
+    first_shown_at: Option<Instant>,
+    done_at: Option<Instant>,
+}
+
+impl RequestTimings {
+    fn log(&self) {
+        let since_refresh = |instant: Option<Instant>| {
+            instant.map(|instant| instant.duration_since(self.refreshed_at).as_millis())
+        };
+        let message = format!(
+            "generation={} debounce={}ms build={}ms headers={:?}ms first_frame={:?}ms first_shown={:?}ms done={:?}ms request_bytes={} sent_bytes={}",
+            self.generation,
+            self.started_at
+                .duration_since(self.refreshed_at)
+                .as_millis(),
+            self.built_at.duration_since(self.started_at).as_millis(),
+            since_refresh(self.headers_at),
+            since_refresh(self.first_frame_at),
+            since_refresh(self.first_shown_at),
+            since_refresh(self.done_at),
+            self.uncompressed_bytes,
+            self.sent_bytes,
+        );
+        log::info!("Cursor Tab timings: {message}");
+        write_cursor_tab_debug(format_args!("timings: {message}"));
     }
 }
 
@@ -382,16 +478,25 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
             "starting request generation={generation}, trigger={trigger:?}"
         ));
         cx.notify();
+        let refreshed_at = Instant::now();
+        // Accepting a prediction is a deliberate action, not mid-word typing,
+        // so there is nothing to coalesce: request the follow-up immediately.
+        let debounce_duration = if trigger == EditPredictionRequestTrigger::PredictionAccepted {
+            Duration::ZERO
+        } else {
+            debounce_duration
+        };
         self.pending_request = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 if !debounce_duration.is_zero() {
                     cx.background_executor().timer(debounce_duration).await;
                 }
                 if !Self::is_current_generation(&this, generation, "after debounce", cx)? {
-                    return Ok(None);
+                    return Ok(());
                 }
-                let request = this.update(cx, |this, cx| {
-                    this.completion_request(
+                let request = this.update(cx, |this, cx| CompletionRequest {
+                    refreshed_at,
+                    ..this.completion_request(
                         buffer,
                         cursor_position,
                         trigger,
@@ -404,10 +509,16 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
             }
             .await;
 
-            this.update(cx, |this, cx| {
-                this.store_completion(generation, &result, cx)
-            })?;
-            result.map(|_| ())
+            if let Err(error) = &result {
+                log::debug!("Cursor Tab did not store completion: error={error:#}");
+                this.update(cx, |this, cx| {
+                    if this.request_generation == generation {
+                        this.pending_request = None;
+                        cx.notify();
+                    }
+                })?;
+            }
+            result
         }));
     }
 

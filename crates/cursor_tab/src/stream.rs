@@ -106,16 +106,52 @@ impl CursorTabCompletion {
 }
 
 #[derive(Default)]
-struct StreamAccumulator {
+pub(crate) struct StreamAccumulator {
     edits: Vec<CursorTabCompletion>,
     current: CursorTabCompletion,
     current_has_content: bool,
     cursor_prediction_target: Option<CursorPredictionTarget>,
     remove_leading_eol: bool,
     is_multidiff_model: Option<bool>,
+    is_done: bool,
 }
 
 impl StreamAccumulator {
+    /// Returns whether the stream is complete; frames after `done_stream` are ignored.
+    pub(crate) fn push_frame(&mut self, frame: ConnectFrame) -> Result<bool> {
+        if self.is_done {
+            return Ok(true);
+        }
+        match frame {
+            ConnectFrame::Message(message) => {
+                log_response_frame(&message);
+                self.is_done = self.apply(*message);
+            }
+            ConnectFrame::EndStream(trailer) => {
+                log::debug!("Cursor Tab response trailer: {trailer}");
+                if let Some(error) = trailer.get("error") {
+                    bail!("Cursor Tab stream error: {error}");
+                }
+            }
+        }
+        Ok(self.is_done)
+    }
+
+    pub(crate) fn completed_edit_count(&self) -> usize {
+        self.edits.len()
+    }
+
+    /// Multidiff edits are final once `done_edit` arrives, so they can be shown
+    /// while the model is still generating later edits and the cursor target.
+    /// Other models may send the replacement range after `done_edit`.
+    pub(crate) fn partial(&self) -> Option<CursorTabStream> {
+        (self.is_multidiff_model == Some(true) && !self.edits.is_empty()).then(|| CursorTabStream {
+            is_multidiff_model: true,
+            edits: self.edits.clone(),
+            cursor_prediction_target: None,
+        })
+    }
+
     fn apply(&mut self, message: StreamCppResponse) -> bool {
         if let Some(model) = message.model_info {
             self.is_multidiff_model = Some(model.is_multidiff_model);
@@ -169,7 +205,7 @@ impl StreamAccumulator {
         self.current_has_content = false;
     }
 
-    fn finish(mut self) -> CursorTabStream {
+    pub(crate) fn finish(mut self) -> CursorTabStream {
         self.finish_current();
         CursorTabStream {
             is_multidiff_model: self.is_multidiff_model == Some(true),
@@ -179,56 +215,53 @@ impl StreamAccumulator {
     }
 }
 
+fn log_response_frame(message: &StreamCppResponse) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+    let range = message.range_to_replace.map(|range| range.debug_summary());
+    let cursor_target = message
+        .cursor_prediction_target
+        .as_ref()
+        .map(|target| target.debug_summary());
+    let model_info = message.model_info.map(|model| {
+        (
+            model.is_fused_cursor_prediction_model,
+            model.is_multidiff_model,
+        )
+    });
+    log::debug!(
+        "Cursor Tab response frame: text={:?}, suggestion_start_line={:?}, range={:?}, begin_edit={:?}, done_edit={:?}, done_stream={:?}, should_remove_leading_eol={:?}, binding_id={:?}, cursor_target={:?}, model_info={:?}",
+        message.text,
+        message.suggestion_start_line,
+        range,
+        message.begin_edit,
+        message.done_edit,
+        message.done_stream,
+        message.should_remove_leading_eol,
+        message.binding_id,
+        cursor_target,
+        model_info,
+    );
+    write_cursor_tab_debug(format_args!(
+        "response frame: text={:?}, range={range:?}, begin_edit={:?}, done_edit={:?}, done_stream={:?}, should_remove_leading_eol={:?}, binding_id={:?}, cursor_target={cursor_target:?}",
+        message.text,
+        message.begin_edit,
+        message.done_edit,
+        message.done_stream,
+        message.should_remove_leading_eol,
+        message.binding_id,
+    ));
+}
+
+#[cfg(test)]
 pub(crate) fn accumulate_stream_frames(
     frames: impl IntoIterator<Item = ConnectFrame>,
 ) -> Result<CursorTabStream> {
     let mut accumulator = StreamAccumulator::default();
     for frame in frames {
-        match frame {
-            ConnectFrame::Message(message) => {
-                let range = message.range_to_replace.map(|range| range.debug_summary());
-                let cursor_target = message
-                    .cursor_prediction_target
-                    .as_ref()
-                    .map(|target| target.debug_summary());
-                let model_info = message.model_info.map(|model| {
-                    (
-                        model.is_fused_cursor_prediction_model,
-                        model.is_multidiff_model,
-                    )
-                });
-                log::debug!(
-                    "Cursor Tab response frame: text={:?}, suggestion_start_line={:?}, range={:?}, begin_edit={:?}, done_edit={:?}, done_stream={:?}, should_remove_leading_eol={:?}, binding_id={:?}, cursor_target={:?}, model_info={:?}",
-                    message.text,
-                    message.suggestion_start_line,
-                    range,
-                    message.begin_edit,
-                    message.done_edit,
-                    message.done_stream,
-                    message.should_remove_leading_eol,
-                    message.binding_id,
-                    cursor_target,
-                    model_info,
-                );
-                write_cursor_tab_debug(format_args!(
-                    "response frame: text={:?}, range={range:?}, begin_edit={:?}, done_edit={:?}, done_stream={:?}, should_remove_leading_eol={:?}, binding_id={:?}, cursor_target={cursor_target:?}",
-                    message.text,
-                    message.begin_edit,
-                    message.done_edit,
-                    message.done_stream,
-                    message.should_remove_leading_eol,
-                    message.binding_id,
-                ));
-                if accumulator.apply(*message) {
-                    break;
-                }
-            }
-            ConnectFrame::EndStream(trailer) => {
-                log::debug!("Cursor Tab response trailer: {trailer}");
-                if let Some(error) = trailer.get("error") {
-                    bail!("Cursor Tab stream error: {error}");
-                }
-            }
+        if accumulator.push_frame(frame)? {
+            break;
         }
     }
     Ok(accumulator.finish())

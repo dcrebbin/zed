@@ -12,6 +12,7 @@ path = "src/cursor_tab.rs"
 anyhow.workspace = true
 edit_prediction.workspace = true
 edit_prediction_types.workspace = true
+flate2 = "1.1.8"
 futures.workspace = true
 gpui.workspace = true
 http_client.workspace = true
@@ -31,3 +32,6 @@ zed_credentials_provider.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
+parking_lot.workspace = true
+reqwest_client.workspace = true
