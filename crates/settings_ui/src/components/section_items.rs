@@ -4,6 +4,7 @@ use ui::{Divider, DividerColor, prelude::*};
 #[derive(IntoElement)]
 pub struct SettingsSectionHeader {
     icon: Option<IconName>,
+    icon_color: Option<Color>,
     label: SharedString,
     no_padding: bool,
 }
@@ -13,12 +14,18 @@ impl SettingsSectionHeader {
         Self {
             label: label.into(),
             icon: None,
+            icon_color: None,
             no_padding: false,
         }
     }
 
     pub fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn icon_color(mut self, icon_color: Color) -> Self {
+        self.icon_color = Some(icon_color);
         self
     }
 
@@ -49,7 +56,7 @@ impl RenderOnce for SettingsSectionHeader {
                     this.child(
                         h_flex()
                             .gap_1p5()
-                            .child(Icon::new(icon).color(Color::Muted))
+                            .child(Icon::new(icon).color(self.icon_color.unwrap_or(Color::Muted)))
                             .child(label),
                     )
                 } else {

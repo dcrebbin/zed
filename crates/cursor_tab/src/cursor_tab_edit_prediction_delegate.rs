@@ -371,9 +371,10 @@ impl CursorTabEditPredictionDelegate {
         cx: &mut Context<Self>,
     ) {
         let show_prompt = self.file_sync.update(cx, |file_sync, _cx| {
-            file_sync.block_authentication(bearer_token)
+            file_sync.block_authentication(bearer_token.clone())
         });
         if show_prompt {
+            crate::note_cursor_tab_authentication_error(bearer_token, cx);
             show_authentication_prompt(error, cx);
         }
     }

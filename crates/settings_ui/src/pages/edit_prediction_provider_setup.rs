@@ -9,7 +9,7 @@ use edit_prediction::{
 };
 use edit_prediction_ui::{get_available_providers, set_completion_provider};
 use gpui::{App, Entity, ScrollHandle, TaskExt, prelude::*};
-use language::language_settings::AllLanguageSettings;
+use language::language_settings::{AllLanguageSettings, EditPredictionProvider};
 
 use settings::Settings as _;
 use ui::{ButtonLink, ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
@@ -132,23 +132,37 @@ pub(crate) fn render_edit_prediction_setup_page(
         .into_any_element()
 }
 
+fn provider_label(provider: EditPredictionProvider, cx: &App) -> String {
+    let Some(name) = provider.display_name() else {
+        return "No provider set".to_string();
+    };
+    if provider == EditPredictionProvider::CursorTab
+        && cursor_tab::cursor_tab_has_authentication_error(cx)
+    {
+        format!("{name} (AUTH ERROR)")
+    } else {
+        name.to_string()
+    }
+}
+
 fn render_provider_dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
     let current_provider = AllLanguageSettings::get_global(cx)
         .edit_predictions
         .provider;
-    let current_provider_name = current_provider.display_name().unwrap_or("No provider set");
+    let current_provider_name = provider_label(current_provider, cx);
 
     let menu = ContextMenu::build(window, cx, move |mut menu, _, cx| {
         let available_providers = get_available_providers(cx);
         let fs = <dyn fs::Fs>::global(cx);
 
         for provider in available_providers {
-            let Some(name) = provider.display_name() else {
+            if provider.display_name().is_none() {
                 continue;
-            };
+            }
             let is_current = provider == current_provider;
+            let label = provider_label(provider, cx);
 
-            menu = menu.toggleable_entry(name, is_current, IconPosition::Start, None, {
+            menu = menu.toggleable_entry(label, is_current, IconPosition::Start, None, {
                 let fs = fs.clone();
                 move |_, cx| {
                     set_completion_provider(fs.clone(), cx, provider);
@@ -275,9 +289,12 @@ fn render_api_key_provider(
 
     let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
 
-    let header = SettingsSectionHeader::new(title)
+    let mut header = SettingsSectionHeader::new(title)
         .icon(icon)
         .no_padding(true);
+    if title == "Cursor Tab" && cursor_tab::cursor_tab_has_authentication_error(cx) {
+        header = header.icon_color(Color::Custom(Color::Disabled.color(cx).opacity(0.55)));
+    }
 
     let description = match docs {
         ApiKeyDocs::Custom { message } => div().min_w_0().w_full().child(

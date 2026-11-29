@@ -37,6 +37,30 @@ struct GlobalCursorTabBearerToken(Entity<ApiKeyState>);
 
 impl Global for GlobalCursorTabBearerToken {}
 
+struct GlobalCursorTabAuthenticationError {
+    bearer_token: Arc<str>,
+}
+
+impl Global for GlobalCursorTabAuthenticationError {}
+
+pub fn cursor_tab_has_authentication_error(cx: &App) -> bool {
+    let Some(error) = cx.try_global::<GlobalCursorTabAuthenticationError>() else {
+        return false;
+    };
+    cursor_tab_bearer_token(cx).as_deref() == Some(error.bearer_token.as_ref())
+}
+
+pub(crate) fn note_cursor_tab_authentication_error(bearer_token: Arc<str>, cx: &mut App) {
+    let already_noted = cx
+        .try_global::<GlobalCursorTabAuthenticationError>()
+        .is_some_and(|error| error.bearer_token == bearer_token);
+    if already_noted {
+        return;
+    }
+    cx.set_global(GlobalCursorTabAuthenticationError { bearer_token });
+    cx.refresh_windows();
+}
+
 pub fn cursor_tab_api_url(cx: &App) -> SharedString {
     all_language_settings(None, cx)
         .edit_predictions

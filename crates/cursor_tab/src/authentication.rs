@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(title, "Authentication error");
         assert_eq!(
             detail,
-            "If you are logged in, try logging out and back in. Log in again, or update your Cursor Tab auth token."
+            "An authentication error has occurred. In Cursor: ensure you are logged in then copy your latest auth token and ensure it is updated within Zed."
         );
     }
 

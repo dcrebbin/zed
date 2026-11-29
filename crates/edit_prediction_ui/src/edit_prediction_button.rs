@@ -320,12 +320,18 @@ impl Render for EditPredictionButton {
                                         .indicator_border_color(Some(
                                             cx.theme().colors().status_bar_background,
                                         ))
-                                }),
+                                })
+                                .when(
+                                    cursor_tab::cursor_tab_has_authentication_error(cx),
+                                    |this| this.icon_color(Color::Disabled).alpha(0.55),
+                                ),
                             move |_window, cx| {
                                 let settings =
                                     &all_language_settings(None, cx).edit_predictions.cursor_tab;
                                 let tooltip_meta =
-                                    if cursor_tab::cursor_tab_bearer_token(cx).is_none() {
+                                    if cursor_tab::cursor_tab_has_authentication_error(cx) {
+                                        "Cursor Tab (AUTH ERROR)"
+                                    } else if cursor_tab::cursor_tab_bearer_token(cx).is_none() {
                                         "Cursor bearer token not configured"
                                     } else if settings.client_version.trim().is_empty()
                                         || settings.request_id.trim().is_empty()
@@ -674,9 +680,16 @@ impl EditPredictionButton {
                 let is_disabled_zed_provider =
                     provider == EditPredictionProvider::Zed && is_zed_provider_disabled;
                 let fs = self.fs.clone();
+                let label = if provider == EditPredictionProvider::CursorTab
+                    && cursor_tab::cursor_tab_has_authentication_error(cx)
+                {
+                    format!("{name} (AUTH ERROR)")
+                } else {
+                    name.to_string()
+                };
 
                 menu = menu.item(
-                    ContextMenuEntry::new(name)
+                    ContextMenuEntry::new(label)
                         .toggleable(IconPosition::Start, is_current && !is_disabled_zed_provider)
                         .disabled(is_disabled_zed_provider)
                         .when(is_disabled_zed_provider, |item| {
