@@ -5,6 +5,7 @@ use http_client::{AsyncBody, HttpClient};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use crate::{
+    authentication::failure_from_response,
     connect::{ConnectDecoder, ConnectFrame, EncodedConnectMessage},
     stream::{CursorTabStream, StreamAccumulator},
 };
@@ -56,10 +57,11 @@ impl StreamCppConnection {
         if !status.is_success() {
             let mut body = Vec::new();
             response.body_mut().read_to_end(&mut body).await?;
-            bail!(
-                "Cursor Tab API error: {status} - {}",
-                String::from_utf8_lossy(&body)
-            );
+            return Err(failure_from_response(
+                "Cursor Tab API error",
+                status,
+                &String::from_utf8_lossy(&body),
+            ));
         }
         Ok(StreamCppResponseReader {
             body: response.into_body(),

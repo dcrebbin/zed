@@ -27,8 +27,9 @@ serde_json.workspace = true
 sha2.workspace = true
 time.workspace = true
 uuid.workspace = true
-zeta_prompt.workspace = true
+zed_actions.workspace = true
 zed_credentials_provider.workspace = true
+zeta_prompt.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

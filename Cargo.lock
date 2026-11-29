@@ -4554,6 +4554,7 @@ dependencies = [
  "sha2",
  "time",
  "uuid",
+ "zed_actions",
  "zed_credentials_provider",
  "zeta_prompt",
 ]

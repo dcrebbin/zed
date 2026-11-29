@@ -19,6 +19,9 @@ use std::{
 };
 
 use crate::{
+    authentication::{
+        CursorAuthenticationError, find_authentication_error, show_authentication_prompt,
+    },
     client::{StreamCppConnection, StreamUpdate},
     connect::encode_compressed_connect_message,
     cursor_tab_bearer_token,
@@ -128,13 +131,7 @@ impl CursorTabEditPredictionDelegate {
         };
         if !file_sync_client_key.trim().is_empty() {
             self.file_sync.update(cx, |file_sync, cx| {
-                file_sync.sync(
-                    &buffer,
-                    &file,
-                    connection.clone(),
-                    file_sync_client_key,
-                    cx,
-                )
+                file_sync.sync(&buffer, &file, connection.clone(), file_sync_client_key, cx)
             });
         }
         CompletionRequest {
@@ -229,6 +226,13 @@ impl CursorTabEditPredictionDelegate {
                 }
             })
             .await?;
+        if this.read_with(cx, |this, cx| {
+            this.file_sync
+                .read(cx)
+                .authentication_blocked(connection.bearer_token.as_ref())
+        })? {
+            return Ok(());
+        }
         let mut timings = RequestTimings {
             generation,
             refreshed_at,
@@ -359,6 +363,20 @@ impl CursorTabEditPredictionDelegate {
         self.pending_request = None;
         self.current_completion = None;
     }
+
+    fn reject_bearer_token(
+        &mut self,
+        bearer_token: Arc<str>,
+        error: &CursorAuthenticationError,
+        cx: &mut Context<Self>,
+    ) {
+        let show_prompt = self.file_sync.update(cx, |file_sync, _cx| {
+            file_sync.block_authentication(bearer_token)
+        });
+        if show_prompt {
+            show_authentication_prompt(error, cx);
+        }
+    }
 }
 
 struct RequestTimings {
@@ -469,6 +487,13 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
         let Some(bearer_token) = cursor_tab_bearer_token(cx) else {
             return;
         };
+        if self
+            .file_sync
+            .read(cx)
+            .authentication_blocked(bearer_token.as_ref())
+        {
+            return;
+        }
         if !should_refresh_for_trigger(trigger, self.retrigger_after_accept) {
             self.retrigger_after_accept = true;
             log::debug!(
@@ -512,30 +537,56 @@ impl EditPredictionDelegate for CursorTabEditPredictionDelegate {
                 if !Self::is_current_generation(&this, generation, "after debounce", cx)? {
                     return Ok(());
                 }
-                let request = this.update(cx, |this, cx| CompletionRequest {
-                    refreshed_at,
-                    ..this.completion_request(
-                        buffer,
-                        cursor_position,
-                        trigger,
-                        generation,
-                        bearer_token,
-                        cx,
-                    )
+                let request = this.update(cx, |this, cx| {
+                    if this
+                        .file_sync
+                        .read(cx)
+                        .authentication_blocked(bearer_token.as_ref())
+                    {
+                        return None;
+                    }
+                    Some(CompletionRequest {
+                        refreshed_at,
+                        ..this.completion_request(
+                            buffer,
+                            cursor_position,
+                            trigger,
+                            generation,
+                            bearer_token.clone(),
+                            cx,
+                        )
+                    })
                 })?;
+                let Some(request) = request else {
+                    return Ok(());
+                };
                 Self::run_completion_request(&this, request, cx).await
             }
             .await;
 
             if let Err(error) = &result {
                 log::debug!("Cursor Tab did not store completion: error={error:#}");
-                this.update(cx, |this, cx| {
-                    if this.request_generation == generation {
-                        this.pending_request = None;
-                        cx.notify();
-                    }
-                })?;
             }
+            let authentication_error = result
+                .as_ref()
+                .err()
+                .and_then(find_authentication_error)
+                .cloned();
+            this.update(cx, |this, cx| {
+                if let Some(authentication_error) = &authentication_error {
+                    this.reject_bearer_token(bearer_token.clone(), authentication_error, cx);
+                }
+                let authentication_blocked = this
+                    .file_sync
+                    .read(cx)
+                    .authentication_blocked(bearer_token.as_ref());
+                if this.request_generation == generation
+                    && (result.is_err() || authentication_blocked)
+                {
+                    this.pending_request = None;
+                    cx.notify();
+                }
+            })?;
             result
         }));
     }

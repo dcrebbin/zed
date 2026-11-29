@@ -4,9 +4,12 @@ use gpui::{AppContext as _, Context, Entity, Task};
 use http_client::AsyncBody;
 use language::{Buffer, BufferId, TextBufferSnapshot};
 use prost::Message as _;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
+    authentication::{
+        failure_from_response, find_authentication_error, show_authentication_prompt,
+    },
     client::{StreamCppConnection, authorization_header_value},
     request::{FSSyncFileRequest, FSUploadFileRequest, FilesyncUpdate, SingleUpdateRequest},
     request_context::{CurrentFileMetadata, sha_256},
@@ -19,6 +22,8 @@ pub(crate) struct FileSync {
     synced_files: HashMap<String, SyncedFile>,
     next_upload_id: u64,
     pending_request: Option<Task<()>>,
+    active_bearer_token: Option<Arc<str>>,
+    rejected_bearer_token: Option<Arc<str>>,
 }
 
 struct SyncedFile {
@@ -47,7 +52,27 @@ impl FileSync {
             synced_files: HashMap::new(),
             next_upload_id: 0,
             pending_request: None,
+            active_bearer_token: None,
+            rejected_bearer_token: None,
         }
+    }
+
+    pub(crate) fn authentication_blocked(&self, bearer_token: &str) -> bool {
+        self.rejected_bearer_token.as_deref() == Some(bearer_token)
+    }
+
+    /// Returns whether this token was newly rejected. Callers show the login
+    /// prompt only for that first rejection, so requests already queued behind
+    /// the failed one stay silent instead of each raising the same dialog.
+    pub(crate) fn block_authentication(&mut self, bearer_token: Arc<str>) -> bool {
+        if self.authentication_blocked(bearer_token.as_ref()) {
+            return false;
+        }
+        self.rejected_bearer_token = Some(bearer_token);
+        // The server never accepted this state, and a rejected token must not
+        // be uploaded again on the next edit.
+        self.synced_files.clear();
+        true
     }
 
     pub(crate) fn sync(
@@ -58,6 +83,15 @@ impl FileSync {
         client_key: String,
         cx: &mut Context<Self>,
     ) {
+        self.active_bearer_token = Some(connection.bearer_token.clone());
+        if self.authentication_blocked(connection.bearer_token.as_ref()) {
+            return;
+        }
+        if self.rejected_bearer_token.is_some() {
+            self.rejected_bearer_token = None;
+            self.synced_files.clear();
+        }
+
         let buffer_snapshot = buffer.read(cx).snapshot();
         let snapshot: &TextBufferSnapshot = &buffer_snapshot;
         let snapshot = snapshot.clone();
@@ -107,6 +141,7 @@ impl FileSync {
 
         let uuid = self.uuid.clone();
         let cookie = file_sync_cookie(&file.workspace_root_path);
+        let bearer_token = connection.bearer_token.clone();
         let previous_request = self.pending_request.take();
         self.pending_request = Some(cx.spawn(async move |this, cx| {
             // Each sync is a delta on top of the previous one, so requests must
@@ -114,12 +149,12 @@ impl FileSync {
             if let Some(previous_request) = previous_request {
                 previous_request.await;
             }
-            let Ok(is_current_upload) = this.read_with(cx, |this, _cx| {
-                this.upload_id_for(&relative_workspace_path) == Some(upload_id)
+            let Ok(should_send) = this.read_with(cx, |this, _cx| {
+                this.should_send(&bearer_token, &relative_workspace_path, upload_id)
             }) else {
                 return;
             };
-            if !is_current_upload {
+            if !should_send {
                 return;
             }
 
@@ -137,6 +172,23 @@ impl FileSync {
             .await;
             if let Err(error) = result {
                 log::error!("Cursor file sync request failed: {error:#}");
+                if let Some(authentication_error) = find_authentication_error(&error).cloned() {
+                    let show_prompt = match this.update(cx, |this, _cx| {
+                        this.block_authentication(bearer_token.clone())
+                    }) {
+                        Ok(show_prompt) => show_prompt,
+                        Err(error) => {
+                            log::debug!("Cursor file sync was dropped: {error:#}");
+                            false
+                        }
+                    };
+                    if show_prompt {
+                        cx.update(|cx| {
+                            show_authentication_prompt(&authentication_error, cx);
+                        });
+                    }
+                    return;
+                }
                 if let Err(error) = this.update(cx, |this, _cx| {
                     if this.upload_id_for(&relative_workspace_path) == Some(upload_id) {
                         this.synced_files.remove(&relative_workspace_path);
@@ -146,6 +198,17 @@ impl FileSync {
                 }
             }
         }));
+    }
+
+    fn should_send(
+        &self,
+        bearer_token: &Arc<str>,
+        relative_workspace_path: &str,
+        upload_id: u64,
+    ) -> bool {
+        self.active_bearer_token.as_ref() == Some(bearer_token)
+            && !self.authentication_blocked(bearer_token.as_ref())
+            && self.upload_id_for(relative_workspace_path) == Some(upload_id)
     }
 
     fn upload_id_for(&self, relative_workspace_path: &str) -> Option<u64> {
@@ -265,7 +328,10 @@ async fn send_file_sync_request(
         .header("content-type", "application/proto")
         .header("connect-protocol-version", "1")
         .header("x-cursor-client-type", "ide")
-        .header("x-cursor-client-version", connection.client_version.as_str())
+        .header(
+            "x-cursor-client-version",
+            connection.client_version.as_str(),
+        )
         .header("x-request-id", connection.request_id.as_str())
         .header("x-session-id", connection.session_id.as_str())
         .header("x-fs-client-key", client_key)
@@ -281,10 +347,11 @@ async fn send_file_sync_request(
     if !status.is_success() {
         let mut body = Vec::new();
         response.body_mut().read_to_end(&mut body).await?;
-        bail!(
-            "Cursor file sync API error: {status} - {}",
-            String::from_utf8_lossy(&body)
-        );
+        return Err(failure_from_response(
+            "Cursor file sync API error",
+            status,
+            &String::from_utf8_lossy(&body),
+        ));
     }
     Ok(())
 }
@@ -292,8 +359,40 @@ async fn send_file_sync_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CURSOR_TAB_API_URL;
-    use language::TextBuffer;
+    use crate::{
+        CURSOR_TAB_API_URL, client::StreamCppConnection, request_context::CurrentFileMetadata,
+    };
+    use gpui::TestAppContext;
+    use http_client::{FakeHttpClient, HttpClient, Response};
+    use language::{Buffer, TextBuffer};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const LOGIN_BODY: &str = r#"{"code":"unauthenticated","message":"Error","details":[{"type":"aiserver.v1.ErrorDetails","debug":{"error":"ERROR_NOT_LOGGED_IN","details":{"title":"Authentication error","detail":"If you are logged in, try logging out and back in.","isRetryable":false,"analyticsMetadata":{"actionRequired":"login"}}}}]}"#;
+
+    fn test_connection(
+        http_client: Arc<dyn HttpClient>,
+        bearer_token: &str,
+    ) -> StreamCppConnection {
+        StreamCppConnection {
+            http_client,
+            api_url: "https://example.test".into(),
+            bearer_token: bearer_token.into(),
+            client_version: "test".into(),
+            request_id: "request".into(),
+            session_id: "session".into(),
+        }
+    }
+
+    fn test_file() -> CurrentFileMetadata {
+        CurrentFileMetadata {
+            relative_workspace_path: "src/main.rs".into(),
+            workspace_root_path: "/workspace".into(),
+            language_id: "rust".into(),
+        }
+    }
 
     fn text_buffer(text: &str) -> Result<TextBuffer> {
         Ok(TextBuffer::new(
@@ -349,5 +448,111 @@ mod tests {
         let buffer = text_buffer("unchanged")?;
         assert!(file_sync_update(buffer.snapshot(), buffer.snapshot()).is_none());
         Ok(())
+    }
+
+    #[gpui::test]
+    async fn authentication_failure_prompts_once_and_stops_requests(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let status = if request_number == 0 { 401 } else { 200 };
+                    let body = if request_number == 0 { LOGIN_BODY } else { "" };
+                    Ok(Response::builder()
+                        .status(status)
+                        .body(body.into())
+                        .unwrap())
+                }
+            }
+        });
+        let http_client: Arc<dyn HttpClient> = http_client;
+
+        let file_sync = cx.new(|_| FileSync::new());
+        let buffer = cx.new(|cx| Buffer::local("fn main() {}\n", cx));
+        let file = test_file();
+        let connection = test_connection(http_client.clone(), "expired-token");
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, connection.clone(), "client-key".into(), cx);
+        });
+        buffer.update(cx, |buffer, cx| {
+            buffer.append("!", cx);
+        });
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, connection.clone(), "client-key".into(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        let (title, detail) = cx
+            .pending_prompt()
+            .expect("authentication failure shows an error prompt");
+        assert_eq!(title, "Authentication error");
+        assert_eq!(
+            detail,
+            "If you are logged in, try logging out and back in. Log in again, or update your Cursor Tab auth token."
+        );
+
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, connection, "client-key".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1,
+            "the rejected token must not be sent again"
+        );
+        cx.simulate_prompt_answer("Dismiss");
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().is_none());
+
+        let updated_connection = test_connection(http_client, "fresh-token");
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, updated_connection, "client-key".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert!(
+            cx.pending_prompt().is_none(),
+            "a new token that succeeds does not prompt again"
+        );
+    }
+
+    #[gpui::test]
+    async fn server_error_retries_on_the_next_sync(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                request_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body("unavailable".into())
+                        .unwrap())
+                }
+            }
+        });
+        let connection = test_connection(http_client, "token");
+        let file_sync = cx.new(|_| FileSync::new());
+        let buffer = cx.new(|cx| Buffer::local("fn main() {}\n", cx));
+        let file = test_file();
+
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, connection.clone(), "client-key".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        assert!(cx.pending_prompt().is_none());
+
+        file_sync.update(cx, |file_sync, cx| {
+            file_sync.sync(&buffer, &file, connection, "client-key".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert!(cx.pending_prompt().is_none());
     }
 }

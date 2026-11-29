@@ -1,3 +1,4 @@
+mod authentication;
 mod client;
 mod connect;
 mod cursor_tab_edit_prediction_delegate;
