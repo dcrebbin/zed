@@ -1,0 +1,353 @@
+use anyhow::{Result, bail};
+use futures::AsyncReadExt as _;
+use gpui::{AppContext as _, Context, Entity, Task};
+use http_client::AsyncBody;
+use language::{Buffer, BufferId, TextBufferSnapshot};
+use prost::Message as _;
+use std::collections::HashMap;
+
+use crate::{
+    client::{StreamCppConnection, authorization_header_value},
+    request::{FSSyncFileRequest, FSUploadFileRequest, FilesyncUpdate, SingleUpdateRequest},
+    request_context::{CurrentFileMetadata, sha_256},
+};
+
+const FILE_SYNC_SERVICE_PATH: &str = "aiserver.v1.FileSyncService/";
+
+pub(crate) struct FileSync {
+    uuid: String,
+    synced_files: HashMap<String, SyncedFile>,
+    next_upload_id: u64,
+    pending_request: Option<Task<()>>,
+}
+
+struct SyncedFile {
+    buffer_id: BufferId,
+    /// Identifies the upload this file's server-side state derives from, so
+    /// that a failed request only invalidates syncs built on top of it.
+    upload_id: u64,
+    model_version: i32,
+    snapshot: TextBufferSnapshot,
+}
+
+enum PendingFileSync {
+    Upload {
+        snapshot: TextBufferSnapshot,
+    },
+    Sync {
+        snapshot: TextBufferSnapshot,
+        update: SingleUpdateRequest,
+    },
+}
+
+impl FileSync {
+    pub(crate) fn new() -> Self {
+        Self {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            synced_files: HashMap::new(),
+            next_upload_id: 0,
+            pending_request: None,
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        file: &CurrentFileMetadata,
+        connection: StreamCppConnection,
+        client_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer_snapshot = buffer.read(cx).snapshot();
+        let snapshot: &TextBufferSnapshot = &buffer_snapshot;
+        let snapshot = snapshot.clone();
+        let relative_workspace_path = file.relative_workspace_path.clone();
+
+        let (upload_id, model_version, pending) = match self
+            .synced_files
+            .get_mut(&relative_workspace_path)
+            .filter(|synced_file| synced_file.buffer_id == snapshot.remote_id())
+        {
+            Some(synced_file) => {
+                if synced_file.snapshot.version() == snapshot.version() {
+                    return;
+                }
+                let update = file_sync_update(&synced_file.snapshot, &snapshot);
+                synced_file.snapshot = snapshot.clone();
+                let Some(update) = update else {
+                    return;
+                };
+                synced_file.model_version = synced_file.model_version.saturating_add(1);
+                (
+                    synced_file.upload_id,
+                    synced_file.model_version,
+                    PendingFileSync::Sync { snapshot, update },
+                )
+            }
+            None => {
+                let upload_id = self.next_upload_id;
+                self.next_upload_id = self.next_upload_id.wrapping_add(1);
+                let model_version = 1;
+                self.synced_files.insert(
+                    relative_workspace_path.clone(),
+                    SyncedFile {
+                        buffer_id: snapshot.remote_id(),
+                        upload_id,
+                        model_version,
+                        snapshot: snapshot.clone(),
+                    },
+                );
+                (
+                    upload_id,
+                    model_version,
+                    PendingFileSync::Upload { snapshot },
+                )
+            }
+        };
+
+        let uuid = self.uuid.clone();
+        let cookie = file_sync_cookie(&file.workspace_root_path);
+        let previous_request = self.pending_request.take();
+        self.pending_request = Some(cx.spawn(async move |this, cx| {
+            // Each sync is a delta on top of the previous one, so requests must
+            // reach the server in order.
+            if let Some(previous_request) = previous_request {
+                previous_request.await;
+            }
+            let Ok(is_current_upload) = this.read_with(cx, |this, _cx| {
+                this.upload_id_for(&relative_workspace_path) == Some(upload_id)
+            }) else {
+                return;
+            };
+            if !is_current_upload {
+                return;
+            }
+
+            let result = async {
+                let request = cx
+                    .background_spawn({
+                        let relative_workspace_path = relative_workspace_path.clone();
+                        async move {
+                            pending.into_request(uuid, relative_workspace_path, model_version)
+                        }
+                    })
+                    .await?;
+                send_file_sync_request(&connection, &client_key, &cookie, request).await
+            }
+            .await;
+            if let Err(error) = result {
+                log::error!("Cursor file sync request failed: {error:#}");
+                if let Err(error) = this.update(cx, |this, _cx| {
+                    if this.upload_id_for(&relative_workspace_path) == Some(upload_id) {
+                        this.synced_files.remove(&relative_workspace_path);
+                    }
+                }) {
+                    log::debug!("Cursor file sync was dropped: {error:#}");
+                }
+            }
+        }));
+    }
+
+    fn upload_id_for(&self, relative_workspace_path: &str) -> Option<u64> {
+        self.synced_files
+            .get(relative_workspace_path)
+            .map(|synced_file| synced_file.upload_id)
+    }
+}
+
+enum FileSyncRequest {
+    Upload(FSUploadFileRequest),
+    Sync(FSSyncFileRequest),
+}
+
+impl FileSyncRequest {
+    fn method_name(&self) -> &'static str {
+        match self {
+            Self::Upload(_) => "FSUploadFile",
+            Self::Sync(_) => "FSSyncFile",
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Upload(request) => request.encode_to_vec(),
+            Self::Sync(request) => request.encode_to_vec(),
+        }
+    }
+}
+
+impl PendingFileSync {
+    fn into_request(
+        self,
+        uuid: String,
+        relative_workspace_path: String,
+        model_version: i32,
+    ) -> Result<FileSyncRequest> {
+        Ok(match self {
+            Self::Upload { snapshot } => {
+                let contents = snapshot.text();
+                FileSyncRequest::Upload(FSUploadFileRequest {
+                    uuid,
+                    relative_workspace_path,
+                    sha256_hash: sha_256(&contents),
+                    contents,
+                    model_version,
+                })
+            }
+            Self::Sync { snapshot, update } => FileSyncRequest::Sync(FSSyncFileRequest {
+                uuid,
+                relative_workspace_path: relative_workspace_path.clone(),
+                model_version,
+                filesync_updates: vec![FilesyncUpdate {
+                    model_version,
+                    relative_workspace_path,
+                    updates: vec![update],
+                    expected_file_length: i32::try_from(
+                        snapshot.offset_to_offset_utf16(snapshot.len()).0,
+                    )?,
+                }],
+                sha256_hash: sha_256(&snapshot.text()),
+            }),
+        })
+    }
+}
+
+/// Coalesces every edit between the two snapshots into a single replacement,
+/// expressed in UTF-16 offsets into the old contents.
+fn file_sync_update(
+    old_snapshot: &TextBufferSnapshot,
+    new_snapshot: &TextBufferSnapshot,
+) -> Option<SingleUpdateRequest> {
+    let mut edits = new_snapshot.edits_since::<usize>(old_snapshot.version());
+    let first_edit = edits.next()?;
+    let last_edit = edits.last().unwrap_or_else(|| first_edit.clone());
+    let old_range = first_edit.old.start..last_edit.old.end;
+    let new_range = first_edit.new.start..last_edit.new.end;
+
+    let start_position = old_snapshot.offset_to_offset_utf16(old_range.start).0;
+    let end_position = old_snapshot.offset_to_offset_utf16(old_range.end).0;
+    Some(SingleUpdateRequest {
+        start_position: saturating_i32(start_position),
+        end_position: saturating_i32(end_position),
+        change_length: saturating_i32(end_position - start_position),
+        replaced_string: new_snapshot.text_for_range(new_range).collect(),
+        range: None,
+    })
+}
+
+fn saturating_i32(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn file_sync_cookie(workspace_root_path: &str) -> String {
+    let hash = sha_256(workspace_root_path);
+    format!("FilesyncCookie={}", &hash[..32])
+}
+
+fn file_sync_api_url(api_url: &str, method_name: &str) -> Result<String> {
+    let api_url = api_url.trim_end_matches('/');
+    if api_url.is_empty() {
+        bail!("Cursor Tab API URL must not be empty");
+    }
+    Ok(format!("{api_url}/{FILE_SYNC_SERVICE_PATH}{method_name}"))
+}
+
+async fn send_file_sync_request(
+    connection: &StreamCppConnection,
+    client_key: &str,
+    cookie: &str,
+    request: FileSyncRequest,
+) -> Result<()> {
+    let api_url = file_sync_api_url(connection.api_url.as_ref(), request.method_name())?;
+    let request = http_client::Request::builder()
+        .method(http_client::Method::POST)
+        .uri(api_url)
+        .header("content-type", "application/proto")
+        .header("connect-protocol-version", "1")
+        .header("x-cursor-client-type", "ide")
+        .header("x-cursor-client-version", connection.client_version.as_str())
+        .header("x-request-id", connection.request_id.as_str())
+        .header("x-session-id", connection.session_id.as_str())
+        .header("x-fs-client-key", client_key)
+        .header(
+            "authorization",
+            authorization_header_value(&connection.bearer_token),
+        )
+        .header("cookie", cookie)
+        .body(AsyncBody::from(request.encode()))?;
+
+    let mut response = connection.http_client.send(request).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let mut body = Vec::new();
+        response.body_mut().read_to_end(&mut body).await?;
+        bail!(
+            "Cursor file sync API error: {status} - {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CURSOR_TAB_API_URL;
+    use language::TextBuffer;
+
+    fn text_buffer(text: &str) -> Result<TextBuffer> {
+        Ok(TextBuffer::new(
+            Default::default(),
+            BufferId::new(1)?,
+            text.to_string(),
+        ))
+    }
+
+    #[test]
+    fn constructs_file_sync_service_url() -> Result<()> {
+        assert_eq!(
+            file_sync_api_url(CURSOR_TAB_API_URL, "FSSyncFile")?,
+            "https://us-only.gcpp.cursor.sh/aiserver.v1.FileSyncService/FSSyncFile"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn computes_file_sync_update_in_utf16_offsets() -> Result<()> {
+        let mut buffer = text_buffer("a😀c")?;
+        let old_snapshot = buffer.snapshot().clone();
+        buffer.edit([(5..5, "longer ")]);
+
+        let update = file_sync_update(&old_snapshot, buffer.snapshot())
+            .ok_or_else(|| anyhow::anyhow!("expected an update"))?;
+        assert_eq!(update.start_position, 3);
+        assert_eq!(update.end_position, 3);
+        assert_eq!(update.change_length, 0);
+        assert_eq!(update.replaced_string, "longer ");
+        Ok(())
+    }
+
+    #[test]
+    fn coalesces_multiple_edits_into_one_replacement() -> Result<()> {
+        let mut buffer = text_buffer("hello world, goodbye world")?;
+        let old_snapshot = buffer.snapshot().clone();
+        buffer.edit([(6..11, "rust")]);
+        buffer.edit([(20..20, "cruel ")]);
+
+        let update = file_sync_update(&old_snapshot, buffer.snapshot())
+            .ok_or_else(|| anyhow::anyhow!("expected an update"))?;
+        assert_eq!(update.start_position, 6);
+        assert_eq!(update.end_position, 21);
+        assert_eq!(update.change_length, 15);
+        assert_eq!(update.replaced_string, "rust, goodbye cruel ");
+        assert_eq!(buffer.text(), "hello rust, goodbye cruel world");
+        Ok(())
+    }
+
+    #[test]
+    fn skips_update_when_nothing_changed() -> Result<()> {
+        let buffer = text_buffer("unchanged")?;
+        assert!(file_sync_update(buffer.snapshot(), buffer.snapshot()).is_none());
+        Ok(())
+    }
+}

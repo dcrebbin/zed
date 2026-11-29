@@ -11,6 +11,7 @@ use crate::{
 
 const STREAM_CPP_PATH: &str = "aiserver.v1.AiService/StreamCpp";
 
+#[derive(Clone)]
 pub(crate) struct StreamCppConnection {
     pub http_client: Arc<dyn HttpClient>,
     pub api_url: SharedString,
@@ -145,7 +146,7 @@ fn stream_cpp_api_url(api_url: &str) -> Result<String> {
     Ok(format!("{api_url}/{STREAM_CPP_PATH}"))
 }
 
-fn authorization_header_value(token: &str) -> String {
+pub(crate) fn authorization_header_value(token: &str) -> String {
     let token = token.trim();
     if token
         .get(..7)

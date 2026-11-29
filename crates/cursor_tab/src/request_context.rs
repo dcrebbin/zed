@@ -355,7 +355,7 @@ pub(crate) fn build_stream_cpp_request(
     .build()
 }
 
-fn sha_256(contents: &str) -> String {
+pub(crate) fn sha_256(contents: &str) -> String {
     format!("{:x}", Sha256::digest(contents.as_bytes()))
 }
 

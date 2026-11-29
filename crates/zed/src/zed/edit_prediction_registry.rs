@@ -277,7 +277,7 @@ fn assign_edit_prediction_provider(
             });
             let http_client = cursor_tab_http_client(client, cx);
             let provider =
-                cx.new(|_| CursorTabEditPredictionDelegate::new(http_client, project, store));
+                cx.new(|cx| CursorTabEditPredictionDelegate::new(http_client, project, store, cx));
             editor.set_edit_prediction_provider(Some(provider), trigger, window, cx);
         }
         Some(EditPredictionProviderConfig::Zed(model)) => {

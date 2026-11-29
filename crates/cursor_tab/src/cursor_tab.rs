@@ -4,6 +4,7 @@ mod cursor_tab_edit_prediction_delegate;
 mod cursor_target;
 mod debug_log;
 mod edits;
+mod file_sync;
 mod multidiff;
 #[cfg(test)]
 mod perf_tests;

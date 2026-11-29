@@ -24,6 +24,7 @@ use crate::{
     cursor_tab_bearer_token,
     debug_log::write_cursor_tab_debug,
     edits::prepare_prediction,
+    file_sync::FileSync,
     request_context::{
         CurrentFileMetadata, CursorTabRequestContext, RequestClock, build_stream_cpp_request,
         file_version, intent_source,
@@ -34,6 +35,7 @@ pub struct CursorTabEditPredictionDelegate {
     http_client: Arc<dyn HttpClient>,
     project: Entity<Project>,
     edit_prediction_store: Entity<EditPredictionStore>,
+    file_sync: Entity<FileSync>,
     pending_request: Option<Task<Result<()>>>,
     current_completion: Option<CurrentCompletion>,
     retrigger_after_accept: bool,
@@ -79,11 +81,13 @@ impl CursorTabEditPredictionDelegate {
         http_client: Arc<dyn HttpClient>,
         project: Entity<Project>,
         edit_prediction_store: Entity<EditPredictionStore>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             http_client,
             project,
             edit_prediction_store,
+            file_sync: cx.new(|_| FileSync::new()),
             pending_request: None,
             current_completion: None,
             retrigger_after_accept: true,
@@ -112,6 +116,27 @@ impl CursorTabEditPredictionDelegate {
         let snapshot = buffer_ref.snapshot();
         let file = CurrentFileMetadata::new(buffer_ref, cx);
         let settings = &all_language_settings(None, cx).edit_predictions.cursor_tab;
+        let model = settings.model.clone();
+        let file_sync_client_key = settings.file_sync_client_key.clone();
+        let connection = StreamCppConnection {
+            http_client: self.http_client.clone(),
+            api_url: settings.api_url.clone().into(),
+            bearer_token,
+            client_version: settings.client_version.clone(),
+            request_id: settings.request_id.clone(),
+            session_id: settings.session_id.clone(),
+        };
+        if !file_sync_client_key.trim().is_empty() {
+            self.file_sync.update(cx, |file_sync, cx| {
+                file_sync.sync(
+                    &buffer,
+                    &file,
+                    connection.clone(),
+                    file_sync_client_key,
+                    cx,
+                )
+            });
+        }
         CompletionRequest {
             buffer,
             snapshot,
@@ -122,15 +147,8 @@ impl CursorTabEditPredictionDelegate {
             started_at,
             file,
             context,
-            model: settings.model.clone(),
-            connection: StreamCppConnection {
-                http_client: self.http_client.clone(),
-                api_url: settings.api_url.clone().into(),
-                bearer_token,
-                client_version: settings.client_version.clone(),
-                request_id: settings.request_id.clone(),
-                session_id: settings.session_id.clone(),
-            },
+            model,
+            connection,
         }
     }
 
