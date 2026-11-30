@@ -3,7 +3,7 @@ use http_client::StatusCode;
 use serde_json::Value;
 
 const AUTHENTICATION_TITLE: &str = "Authentication error";
-const AUTHENTICATION_INSTRUCTION: &str = "Log in again, or update your Cursor Tab auth token.";
+const AUTHENTICATION_DETAIL: &str = "An authentication error has occurred. In Cursor: ensure you are logged in then copy your latest auth token and ensure it is updated within Zed.";
 const CURSOR_TAB_SETTINGS_PATH: &str = "edit_predictions.providers";
 
 #[derive(Clone, Debug)]
@@ -18,8 +18,8 @@ impl std::fmt::Display for CursorAuthenticationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "Cursor authentication failed: {} - {}",
-            self.status, self.body
+            "Cursor authentication failed: {} - {} ({})",
+            self.status, self.body, self.detail
         )
     }
 }
@@ -43,63 +43,71 @@ pub(crate) fn failure_from_response(prefix: &str, status: StatusCode, body: &str
     }
 }
 
-/// Shows a single error prompt asking the user to log in or replace the token.
-/// `Update Auth Token` opens the edit-prediction provider settings.
 pub(crate) fn show_authentication_prompt(error: &CursorAuthenticationError, cx: &mut App) {
     let Some(window) = cx
         .active_window()
         .or_else(|| cx.windows().into_iter().next())
     else {
         log::error!(
-            "Cursor authentication failed ({}); no window was available to ask for an updated auth token",
+            "Cursor authentication failed ({}); no window was available to open provider settings",
             error.title
         );
         return;
     };
 
     let (title, detail) = prompt_copy(error);
-    let prompt = match cx.update_window(window, |_, window, cx| {
-        if window.has_active_prompt() {
-            log::error!("Cursor authentication failed ({title}) while another prompt is open");
-            return None;
-        }
-        Some(window.prompt(
-            PromptLevel::Critical,
-            &title,
-            Some(&detail),
-            &[
-                PromptButton::ok("Update Auth Token"),
-                PromptButton::cancel("Dismiss"),
-            ],
+    let windows_before = cx.windows();
+    if let Err(error) = cx.update_window(window, |_, window, cx| {
+        window.dispatch_action(
+            zed_actions::OpenSettingsAt {
+                path: CURSOR_TAB_SETTINGS_PATH.to_string(),
+                target: None,
+            }
+            .boxed_clone(),
             cx,
-        ))
+        );
     }) {
-        Ok(Some(prompt)) => prompt,
-        Ok(None) => return,
-        Err(error) => {
-            log::error!("failed to show the Cursor authentication prompt: {error:#}");
-            return;
-        }
-    };
+        log::error!("failed to open Cursor Tab provider settings: {error:#}");
+    }
 
-    cx.spawn(async move |cx| {
-        if prompt.await != Ok(0) {
-            return;
-        }
-        if let Err(error) = cx.update_window(window, |_, window, cx| {
-            window.dispatch_action(
-                zed_actions::OpenSettingsAt {
-                    path: CURSOR_TAB_SETTINGS_PATH.to_string(),
-                    target: None,
+    cx.defer(move |cx| {
+        cx.defer(move |cx| {
+            let Some(prompt_window) = cx
+                .windows()
+                .into_iter()
+                .find(|candidate| !windows_before.contains(candidate))
+                .or(Some(window))
+            else {
+                return;
+            };
+            let prompt = match cx.update_window(prompt_window, |_, window, cx| {
+                if window.has_active_prompt() {
+                    log::error!(
+                        "Cursor authentication failed ({title}) while another prompt is open"
+                    );
+                    return None;
                 }
-                .boxed_clone(),
-                cx,
-            );
-        }) {
-            log::error!("failed to open Cursor Tab auth token settings: {error:#}");
-        }
-    })
-    .detach();
+                Some(window.prompt(
+                    PromptLevel::Critical,
+                    &title,
+                    Some(&detail),
+                    &[PromptButton::cancel("Dismiss")],
+                    cx,
+                ))
+            }) {
+                Ok(Some(prompt)) => prompt,
+                Ok(None) => return,
+                Err(error) => {
+                    log::error!("failed to show the Cursor authentication prompt: {error:#}");
+                    return;
+                }
+            };
+            cx.spawn(async move |_cx| {
+                prompt.await.ok();
+            })
+            .detach();
+        });
+    });
 }
 
 fn authentication_error(status: StatusCode, body: &str) -> Option<CursorAuthenticationError> {
@@ -148,17 +156,7 @@ fn prompt_copy(error: &CursorAuthenticationError) -> (String, String) {
     } else {
         error.title.clone()
     };
-    let mut detail = error.detail.trim().to_string();
-    if !detail.to_lowercase().contains("auth token") {
-        if !detail.is_empty() && !detail.ends_with(['.', '!', '?']) {
-            detail.push('.');
-        }
-        if !detail.is_empty() {
-            detail.push(' ');
-        }
-        detail.push_str(AUTHENTICATION_INSTRUCTION);
-    }
-    (title, detail)
+    (title, AUTHENTICATION_DETAIL.to_string())
 }
 
 fn json_string_field(value: &Value, field: &str) -> Option<String> {

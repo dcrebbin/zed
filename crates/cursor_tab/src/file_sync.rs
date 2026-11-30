@@ -61,16 +61,11 @@ impl FileSync {
         self.rejected_bearer_token.as_deref() == Some(bearer_token)
     }
 
-    /// Returns whether this token was newly rejected. Callers show the login
-    /// prompt only for that first rejection, so requests already queued behind
-    /// the failed one stay silent instead of each raising the same dialog.
     pub(crate) fn block_authentication(&mut self, bearer_token: Arc<str>) -> bool {
         if self.authentication_blocked(bearer_token.as_ref()) {
             return false;
         }
         self.rejected_bearer_token = Some(bearer_token);
-        // The server never accepted this state, and a rejected token must not
-        // be uploaded again on the next edit.
         self.synced_files.clear();
         true
     }

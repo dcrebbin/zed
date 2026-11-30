@@ -82,11 +82,9 @@ pub fn cursor_tab_bearer_token_state(cx: &mut App) -> Entity<ApiKeyState> {
 }
 
 pub fn cursor_tab_bearer_token(cx: &App) -> Option<Arc<str>> {
+    let state = cx.try_global::<GlobalCursorTabBearerToken>()?;
     let api_url = cursor_tab_api_url(cx);
-    cx.try_global::<GlobalCursorTabBearerToken>()?
-        .0
-        .read(cx)
-        .key(&api_url)
+    state.0.read(cx).key(&api_url)
 }
 
 pub fn load_cursor_tab_bearer_token(cx: &mut App) -> Task<Result<(), AuthenticateError>> {
