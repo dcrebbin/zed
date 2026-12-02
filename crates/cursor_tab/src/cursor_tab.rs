@@ -12,6 +12,7 @@ mod perf_tests;
 mod request;
 mod request_context;
 mod response;
+mod safe_storage;
 mod stream;
 
 use gpui::{App, AppContext as _, Entity, Global, SharedString, Task};
@@ -26,6 +27,7 @@ pub use connect::{
 pub use cursor_tab_edit_prediction_delegate::CursorTabEditPredictionDelegate;
 pub use request::*;
 pub use response::{CursorPredictionTarget, ModelInfo, RangeToReplace, StreamCppResponse};
+pub use safe_storage::{cursor_state_database_path, retrieve_cursor_bearer_token};
 
 pub const CURSOR_TAB_API_URL: &str = "https://us-only.gcpp.cursor.sh";
 pub const CURSOR_TAB_MODEL: &str = "fast";

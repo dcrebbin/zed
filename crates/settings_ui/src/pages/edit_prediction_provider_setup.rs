@@ -12,7 +12,9 @@ use gpui::{App, Entity, ScrollHandle, TaskExt, prelude::*};
 use language::language_settings::{AllLanguageSettings, EditPredictionProvider};
 
 use settings::Settings as _;
+use std::rc::Rc;
 use ui::{ButtonLink, ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
+use ui_input::InputField;
 use workspace::AppState;
 
 const OLLAMA_API_URL_PLACEHOLDER: &str = "http://localhost:11434";
@@ -271,21 +273,53 @@ fn render_api_key_provider(
         )
     });
 
-    let write_key = move |api_key: Option<String>, cx: &mut App| {
-        let credentials_provider = zed_credentials_provider::global(cx);
-        api_key_state
-            .update(cx, |key_state, cx| {
-                let url = current_url(cx);
-                key_state.store(
-                    url,
-                    api_key,
-                    |key_state| key_state,
-                    credentials_provider,
-                    cx,
-                )
-            })
-            .detach_and_log_err(cx);
-    };
+    let write_key: Rc<dyn Fn(Option<String>, &mut App)> =
+        Rc::new(move |api_key: Option<String>, cx: &mut App| {
+            let credentials_provider = zed_credentials_provider::global(cx);
+            api_key_state
+                .update(cx, |key_state, cx| {
+                    let url = current_url(cx);
+                    key_state.store(
+                        url,
+                        api_key,
+                        |key_state| key_state,
+                        credentials_provider,
+                        cx,
+                    )
+                })
+                .detach_and_log_err(cx);
+        });
+
+    let safe_storage_retrieval = (title == "Cursor Tab" && !is_from_env_var).then(|| {
+        let write_key = write_key.clone();
+        render_cursor_safe_storage_retrieval(
+            Rc::new(move |token, cx| (*write_key)(Some(token), cx)),
+            window,
+            cx,
+        )
+    });
+
+    let cursor_tab_warning = (title == "Cursor Tab").then(|| {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .child(
+                Icon::new(IconName::Warning)
+                    .size(IconSize::Small)
+                    .color(Color::Warning),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(
+                        "Use at your own risk. This is not an official Cursor integration: it reuses your Cursor session token, which may break at any time or violate Cursor's terms of service.",
+                    )
+                    .size(LabelSize::Small)
+                    .color(Color::Warning),
+                ),
+            )
+    });
 
     let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
 
@@ -332,7 +366,11 @@ fn render_api_key_provider(
     };
 
     let container = if has_key {
-        base_container.child(header).child(
+        base_container
+            .child(header)
+            .children(cursor_tab_warning)
+            .children(safe_storage_retrieval)
+            .child(
             ConfiguredApiCard::new(format!("{title}-reset-key"), configured_card_label)
                 .button_label(credential_kind.reset_label())
                 .button_tab_index(0)
@@ -346,11 +384,15 @@ fn render_api_key_provider(
                     })
                 })
                 .on_click(move |_, _, cx| {
-                    write_key(None, cx);
+                    (*write_key)(None, cx);
                 }),
         )
     } else {
-        base_container.child(header).child(
+        base_container
+            .child(header)
+            .children(cursor_tab_warning)
+            .children(safe_storage_retrieval)
+            .child(
             h_flex()
                 .pt_2p5()
                 .w_full()
@@ -396,6 +438,146 @@ fn render_api_key_provider(
                 .child(additional_fields),
         )
     })
+}
+
+/// The "Cursor Safe Storage key" input and the button that uses it to read and
+/// decrypt the bearer token from Cursor's local state database.
+fn render_cursor_safe_storage_retrieval(
+    store_token: Rc<dyn Fn(String, &mut App)>,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let key_input = window.use_keyed_state("cursor-tab-safe-storage-key", cx, |window, cx| {
+        InputField::new(window, cx, "Cursor Safe Storage key").masked(true)
+    });
+    // The status message and whether it is an error.
+    let status = window.use_keyed_state("cursor-tab-safe-storage-status", cx, |_, _| {
+        None::<(SharedString, bool)>
+    });
+    let current_status = status.read(cx).clone();
+
+    let retrieve = {
+        let key_input = key_input.clone();
+        let status = status.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            let safe_storage_key = key_input.read(cx).text(cx);
+            status.update(cx, |status, cx| {
+                *status = Some(("Retrieving token from Cursor…".into(), false));
+                cx.notify();
+            });
+            let store_token = store_token.clone();
+            let status = status.clone();
+            cx.spawn(async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        cursor_tab::retrieve_cursor_bearer_token(&safe_storage_key)
+                    })
+                    .await;
+                cx.update(|cx| {
+                    let message = match result {
+                        Ok(token) => {
+                            store_token(token, cx);
+                            ("Bearer token retrieved and saved.".into(), false)
+                        }
+                        Err(error) => (format!("{error:#}").into(), true),
+                    };
+                    status.update(cx, |status, cx| {
+                        *status = Some(message);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        }
+    };
+
+    v_flex()
+        .pt_2p5()
+        .w_full()
+        .min_w_0()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .max_w_1_2()
+                        .gap_0p5()
+                        .child(Label::new("Cursor Safe Storage key"))
+                        .child(
+                            Label::new(
+                                "To find it, use Keychain Access on this Mac. It is only used to decrypt the token Cursor stored on this machine.",
+                            )
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .child(
+                            v_flex().gap_0p5().children(
+                                [
+                                    "Open Keychain Access",
+                                    "Search for \"Cursor Safe Storage\"",
+                                    "Right Click -> Copy Password -> Authenticate",
+                                    "Paste the password here",
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, step)| {
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .items_start()
+                                        .child(
+                                            div().w_4().flex_none().child(
+                                                Label::new(format!("{}.", index + 1))
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Label::new(step)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            ),
+                                        )
+                                }),
+                            ),
+                        ),
+                )
+                .child(div().min_w_64().child(key_input)),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .child(
+                    div().min_w_0().when_some(current_status, |this, (message, is_error)| {
+                        this.child(Label::new(message).size(LabelSize::Small).color(
+                            if is_error {
+                                Color::Error
+                            } else {
+                                Color::Muted
+                            },
+                        ))
+                    }),
+                )
+                .child(
+                    Button::new("cursor-tab-retrieve-token", "Retrieve Bearer Token")
+                        .style(ButtonStyle::Outlined)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .on_click(retrieve),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_ollama_provider(

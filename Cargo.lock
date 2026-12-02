@@ -4534,7 +4534,11 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 name = "cursor_tab"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
+ "base64 0.22.1",
+ "cbc",
+ "dirs",
  "edit_prediction",
  "edit_prediction_types",
  "flate2",
@@ -4547,11 +4551,14 @@ dependencies = [
  "log",
  "lsp",
  "parking_lot",
+ "pbkdf2 0.12.2",
  "project",
  "prost",
  "reqwest_client",
  "serde_json",
+ "sha1",
  "sha2",
+ "sqlez",
  "time",
  "uuid",
  "zed_actions",
